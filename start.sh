@@ -18,13 +18,31 @@ fi
 export HOME=/var/data
 export DISPLAY=:99
 
-Xvfb :99 -screen 0 1600x1000x24 -ac +extension GLX +render -noreset >/var/data/xvfb.log 2>&1 &
+# Start a clean virtual X display and report the real Xvfb error if it fails.
+rm -f /tmp/.X99-lock
+rm -rf /tmp/.X11-unix/X99
+Xvfb :99 -screen 0 1600x1000x24 -nolisten tcp -ac -noreset >/var/data/xvfb.log 2>&1 &
 XVFB_PID=$!
-for i in $(seq 1 20); do
-  if xdpyinfo -display :99 >/dev/null 2>&1; then break; fi
+DISPLAY_READY=0
+for i in $(seq 1 30); do
+  if ! kill -0 "$XVFB_PID" 2>/dev/null; then
+    echo "ERROR: Xvfb process exited during startup. Xvfb output follows:" >&2
+    cat /var/data/xvfb.log >&2 || true
+    exit 1
+  fi
+  if xdpyinfo -display :99 >/dev/null 2>&1; then
+    DISPLAY_READY=1
+    break
+  fi
   sleep 1
 done
-xdpyinfo -display :99 >/dev/null 2>&1 || { echo "ERROR: Virtual display failed to start."; exit 1; }
+if [ "$DISPLAY_READY" -ne 1 ]; then
+  echo "ERROR: Xvfb is still running but display :99 did not become ready. Xvfb output follows:" >&2
+  cat /var/data/xvfb.log >&2 || true
+  echo "Display-related processes:" >&2
+  ps aux | grep -E '[X]vfb|[X]org' >&2 || true
+  exit 1
+fi
 
 fluxbox >/var/data/fluxbox.log 2>&1 &
 
@@ -45,4 +63,4 @@ cleanup() {
 trap cleanup EXIT TERM INT
 
 # Serve the browser landing page and noVNC, forwarding WebSocket traffic to VNC.
-exec websockify --web=/usr/share/novnc --web-port "${PORT}" 0.0.0.0:5901 127.0.0.1:5900
+exec websockify --web=/usr/share/novnc "${PORT}" 127.0.0.1:5900
