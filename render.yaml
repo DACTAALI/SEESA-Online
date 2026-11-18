@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: seesa-report-manager-desktop
+    runtime: docker
+    plan: starter
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /
+    envVars:
+      - key: VNC_PASSWORD
+        sync: false
+    disk:
+      name: seesa-school-data
+      mountPath: /var/data
+      sizeGB: 1
