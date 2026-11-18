@@ -22,9 +22,14 @@ app.config['SECRET_KEY'] = secret_key
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 
-uri=os.getenv('DATABASE_URL','sqlite:///seesa_online.db')
-if uri.startswith('postgres://'): uri=uri.replace('postgres://','postgresql://',1)
-app.config['SQLALCHEMY_DATABASE_URI']=uri
+uri = os.getenv('DATABASE_URL', 'sqlite:///seesa_online.db').strip()
+# Render may provide either legacy postgres:// or postgresql:// URLs.
+# The project installs psycopg v3, so select its SQLAlchemy dialect explicitly.
+if uri.startswith('postgres://'):
+ uri = uri.replace('postgres://', 'postgresql+psycopg://', 1)
+elif uri.startswith('postgresql://'):
+ uri = uri.replace('postgresql://', 'postgresql+psycopg://', 1)
+app.config['SQLALCHEMY_DATABASE_URI'] = uri
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS']=False
 app.config['SQLALCHEMY_ENGINE_OPTIONS']={'pool_pre_ping':True}
 db=SQLAlchemy(app)
