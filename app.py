@@ -14,10 +14,20 @@ APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 DB_PATH = os.path.join(APP_DIR, "seesa_reports.db")
 
 def db():
-    c = sqlite3.connect(DB_PATH)
+    # Database lives beside app.py. In hosted deployment this directory is
+    # the persistent Render disk (/var/data), not the disposable container.
+    c = sqlite3.connect(DB_PATH, timeout=30)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
+    c.execute("PRAGMA busy_timeout=30000")
+    c.execute("PRAGMA journal_mode=WAL")
     return c
+
+
+ONLINE_REPORTS_DIR = os.environ.get(
+    "SEESA_ONLINE_REPORTS_DIR",
+    os.path.join(APP_DIR, "online_reports")
+)
 
 
 def combination_includes_subject(combination, subject_code, subject_name):
@@ -1710,13 +1720,22 @@ class App(tk.Tk):
         folder=filedialog.askdirectory()
         if not folder:return
         try:
+            os.makedirs(ONLINE_REPORTS_DIR, exist_ok=True)
             for lid in ids:
                 with db() as c:
                     r=c.execute("SELECT first_name,last_name,admission_no FROM learners WHERE id=?",(lid,)).fetchone()
                 safe="_".join((r["first_name"]+"_"+r["last_name"]).split())
-                self.pdf_for(lid,os.path.join(folder,f'{safe}_{r["admission_no"] or lid}.pdf'))
+                filename=f'{safe}_{r["admission_no"] or lid}.pdf'
+                local_path=os.path.join(folder,filename)
+                self.pdf_for(lid,local_path)
+                # Publish a persistent copy for authenticated browser downloads.
+                shutil.copy2(local_path, os.path.join(ONLINE_REPORTS_DIR, filename))
         except Exception as e:return messagebox.showerror("PDF error",str(e))
-        messagebox.showinfo("Complete",f"Generated {len(ids)} report card PDF files in:\n{folder}")
+        messagebox.showinfo(
+            "Complete",
+            f"Generated {len(ids)} report card PDF files in:\n{folder}"
+            f"\n\nOnline downloads: open /downloads/ in your browser."
+        )
 
     def export_csv(self):
         path=filedialog.asksaveasfilename(defaultextension=".csv",filetypes=[("CSV files","*.csv")])
