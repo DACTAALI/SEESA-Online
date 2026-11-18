@@ -7,7 +7,21 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from sqlalchemy import UniqueConstraint, text, or_
 
 app=Flask(__name__)
-app.config['SECRET_KEY']=os.getenv('SECRET_KEY','change-this-secret-before-deployment-'+secrets.token_hex(8))
+
+# Render runs multiple Gunicorn workers. All workers must share one stable key
+# or login cookies can fail when requests are handled by different workers.
+secret_key = os.getenv('SECRET_KEY')
+if not secret_key:
+ if os.getenv('RENDER'):
+  raise RuntimeError(
+   'Missing SECRET_KEY. In Render, open Environment and add SECRET_KEY '
+   'with a long random value, then redeploy.'
+  )
+ secret_key = 'local-development-only-change-before-deployment'
+app.config['SECRET_KEY'] = secret_key
+app.config['SESSION_COOKIE_HTTPONLY'] = True
+app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+
 uri=os.getenv('DATABASE_URL','sqlite:///seesa_online.db')
 if uri.startswith('postgres://'): uri=uri.replace('postgres://','postgresql://',1)
 app.config['SQLALCHEMY_DATABASE_URI']=uri
@@ -90,7 +104,14 @@ def eligible(learner,subject):
 def login():
  if request.method=='POST':
   u=User.query.filter_by(username=request.form['username'].strip(),active=True).first()
-  if u and check_password_hash(u.password,request.form['password']): session.update(uid=u.id,role=u.role,full_name=u.full_name or u.username); return redirect(request.args.get('next') or url_for('dashboard'))
+  if u and check_password_hash(u.password,request.form['password']):
+   session.clear()
+   session.update(uid=u.id,role=u.role,full_name=u.full_name or u.username)
+   # Only allow a local relative redirect, never an external website.
+   next_url = request.args.get('next', '')
+   if not next_url.startswith('/') or next_url.startswith('//'):
+    next_url = url_for('dashboard')
+   return redirect(next_url)
   flash('Invalid username or password.','danger')
  return render_template_string('''<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet"><style>body{background:linear-gradient(135deg,#17365d,#3977a8);min-height:100vh;display:grid;place-items:center}.login{width:min(420px,94vw);background:white;padding:34px;border-radius:16px;box-shadow:0 15px 50px #0003}</style></head><body><form class="login" method="post"><h3 class="mb-1">SEESA</h3><p class="text-muted">Report Card Manager · Online</p>{% with m=get_flashed_messages(with_categories=true) %}{% for c,t in m %}<div class="alert alert-{{c}}">{{t}}</div>{% endfor %}{% endwith %}<label class="form-label">Username</label><input class="form-control mb-3" name="username" required autofocus><label class="form-label">Password</label><input class="form-control mb-4" type="password" name="password" required><button class="btn btn-primary w-100">Sign in</button></form></body></html>''')
 @app.route('/logout')
