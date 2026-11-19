@@ -1,37 +1,43 @@
-# SEESA Desktop — browser-hosted online deployment
+# SEESA Report Card Manager — Corrected Render Deployment Package
 
-This deployment keeps the original SEESA Tkinter desktop application and displays it in Chrome through noVNC. The application screens and existing menus/functions are not rebuilt or redesigned. `app.py` is only adjusted to use a persistent hosted database and to publish generated class-report PDFs for authenticated browser downloads.
+This package is a browser-based Flask application. Other computers, tablets and phones access it through the Render URL; they do not need Python or the source files installed locally.
 
-## Deploy on Render
+## Root files required in the GitHub repository
 
-1. Extract this ZIP.
-2. Create a **private** GitHub repository and upload the contents of `SEESA_Desktop_Online_Exact` to the repository root (not the ZIP itself).
-3. In Render, select **New + → Blueprint**, connect the repository, and apply `render.yaml`.
-4. Set `VNC_PASSWORD` in the Render environment. Use a strong password of **8 characters or fewer** (the VNC protocol used here has this limit).
-5. Keep the Starter plan and the persistent disk mounted at `/var/data`. Do not remove the disk when redeploying.
-6. Wait for Render to report **Live**, then open the service's HTTPS URL in Chrome. The page automatically opens the hosted SEESA desktop.
-7. When prompted by noVNC, enter the `VNC_PASSWORD`. This is the remote-desktop password; it does not replace or modify any application login screen.
+Make sure these files are in the **repository root** (not nested inside another `source code` folder):
+- `app.py`
+- `desktop_app.py`
+- `Dockerfile` (exact filename; not `Dockerfile.txt`)
+- `requirements.txt`
+- `render.yaml`
+- `seesa_reports.db`
+- `start.sh` (optional)
 
-## Online database
+## Deploy to Render
 
-- The live database is `/var/data/seesa_reports.db` on Render's persistent disk.
-- The bundled database is copied to that location only on the first start. Later starts do not overwrite the live database.
-- SQLite uses WAL journaling, foreign-key enforcement, and a 30-second busy timeout.
-- Keep the GitHub repository private because the bundled database may contain learner information.
-- Back up the database regularly using the application's existing backup function and retain a separate secure copy.
+1. Back up your current Render database before changing the service.
+2. Upload/commit these package files to the GitHub repository connected to your Render service. Place them at the repository root.
+3. Render Dashboard → your service → Settings. Confirm **Runtime = Docker** and the Dockerfile path is `./Dockerfile`.
+4. Confirm the persistent disk is attached and mounted at `/var/data`. **Keep the existing disk** if it contains the live database. Do not delete it or create a replacement unless you have a verified backup.
+5. Environment variables:
+   - `SEESA_DATA_DIR` = `/var/data`
+   - `ADMIN_USERNAME` = the intended initial admin username
+   - `ADMIN_PASSWORD` = set a strong initial password (do not put this in GitHub)
+   - `SECRET_KEY` = a stable random secret; use Render's generated value or a long random value
+6. Deploy the latest commit. The service health check is `/healthz`.
+7. Open the public Render URL on another device. It should show the login page; no local source file is required.
 
-## Download generated reports in Chrome
+## Persistent database behavior
 
-1. In SEESA, open the existing Report Cards area and use the existing class PDF generation function.
-2. Choose a destination folder in the hosted desktop dialog as before. The application also copies each generated PDF into the persistent online reports folder.
-3. In another Chrome tab, open `https://YOUR-SERVICE.onrender.com/downloads/`.
-4. Sign in with username `seesa` and the `VNC_PASSWORD` configured in Render. Select a PDF to download it to the device running Chrome.
+- The SQLite database is stored at `/var/data/seesa_reports.db` on the Render persistent disk.
+- The included seed `seesa_reports.db` is copied into the persistent disk only if the persistent copy does not already exist. Later deploys should not overwrite the live database.
+- Reports are stored under the persistent data directory.
+- Keep the existing persistent disk when redeploying, and make a backup before major changes.
 
-The `/downloads/` directory is protected by HTTP Basic Authentication. Only reports generated after this deployment are copied to the online download folder; existing files in the selected desktop folder are not automatically uploaded.
+## Login recovery
 
-## Important limitations
+If an existing database already has administrator credentials, changing `ADMIN_USERNAME` / `ADMIN_PASSWORD` in Render may not overwrite stored credentials. Use `/reset-credentials` with the configured `SECRET_KEY` (or `RESET_KEY`) as the master recovery key to change the stored username and password.
 
-- Browser dialogs belong to the hosted desktop, not the local phone/computer. Use `/downloads/` to retrieve generated class PDFs onto your device.
-- The application remains a single hosted desktop session with its existing SQLite database. It is not a multi-user web rewrite.
-- Do not remove the persistent disk or change its mount path. Doing so risks losing the live database and online reports.
-- For troubleshooting, inspect Render logs and `/var/data/xvfb.log`, `/var/data/x11vnc.log`, `/var/data/websockify.log`, and `/var/data/seesa-app.log`.
+## Render Blueprint
+
+`render.yaml` defines a Docker web service, health check, persistent disk, generated `SECRET_KEY`, `ADMIN_USERNAME`, and prompts for `ADMIN_PASSWORD`. If you use the Blueprint, review the service and disk settings before applying.
