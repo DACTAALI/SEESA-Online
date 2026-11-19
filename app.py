@@ -618,7 +618,7 @@ def make_pdf(lid, year, term, assessment):
     if l['level'] == 'A-Level':
         table = [['SUBJECT', 'CODE', 'MID /20', 'END /80', 'TOTAL', 'GRADE', 'REMARK', 'INITIALS']]
         style_cmds.append(('ALIGN', (2, 0), (7, -1), 'CENTER'))
-        style_cmds.append(('FONTSIZE', (0, 1), (-1, -1), 12))
+        style_cmds.append(('FONTSIZE', (0, 1), (-1, -1), 11))
         for r in rows:
             start_row = len(table)
             paper_count = len(r['details'])
