@@ -100,6 +100,12 @@ server {
         proxy_read_timeout 86400;
     }
 
+    # noVNC's static directory has no index.html on this image.
+    # Send the service root directly to the remote desktop page.
+    location = / {
+        return 302 "/vnc.html?autoconnect=1&resize=remote&path=websockify";
+    }
+
     location / {
         proxy_pass http://127.0.0.1:6080;
         proxy_http_version 1.1;
