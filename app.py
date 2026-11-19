@@ -634,10 +634,12 @@ def make_pdf(lid, year, term, assessment):
                 ])
             end_row = len(table) - 1
             if paper_count > 1:
+                style_cmds.append(('SPAN', (0, start_row), (0, end_row)))
+                style_cmds.append(('VALIGN', (0, start_row), (0, end_row), 'MIDDLE'))
                 style_cmds.append(('SPAN', (5, start_row), (5, end_row)))
                 style_cmds.append(('VALIGN', (5, start_row), (5, end_row), 'MIDDLE'))
                 style_cmds.append(('ALIGN', (5, start_row), (5, end_row), 'CENTER'))
-            style_cmds.append(('FONTSIZE', (5, start_row), (5, end_row), 11))
+            style_cmds.append(('FONTSIZE', (5, start_row), (5, end_row), 14))
             style_cmds.append(('FONTNAME', (5, start_row), (5, end_row), 'Helvetica-Bold'))
         widths = [115, 55, 52, 52, 50, 42, 136, 40]
     else:
