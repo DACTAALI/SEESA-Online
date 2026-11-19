@@ -126,32 +126,6 @@ def ensure_assessment(level, cls, year, term, assess):
         c.execute('INSERT OR IGNORE INTO assessments(level,class_name,year,term,assessment) VALUES(?,?,?,?,?)', (level, cls, year, term, assess))
         return c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?', (level, cls, year, term, assess)).fetchone()['id']
 
-def grade_point(grade):
-    if grade is None:
-        return 0
-    g = str(grade).strip().upper()
-    if not g:
-        return 0
-    return {
-        'A': 6,
-        'B': 5,
-        'C': 4,
-        'D': 3,
-        'E': 2,
-        'O': 1,
-    }.get(g, 0)
-
-def get_total_points(*grades):
-    total_points = 0
-    has_grade = False
-    for g in grades:
-        if g is not None and str(g).strip() != '':
-            has_grade = True
-            total_points += grade_point(g)
-    if not has_grade:
-        return None
-    return total_points
-
 def a_level_mid_contribution(x): return float(x) * .2 if x is not None else None
 def a_level_end_contribution(x): return float(x) * .8 if x is not None else None
 def calculate_a_level_total(mid, end):
@@ -184,15 +158,11 @@ def _uneb_mark_to_points(mark):
 
 DESKTOP_SOURCE = os.path.join(BASE_DIR, 'desktop_app.py')
 if os.path.exists(DESKTOP_SOURCE):
-    try:
-        _src = open(DESKTOP_SOURCE, encoding='utf-8').read()
-        _a = _src.find('_UNEB_SUBJECT_LOOKUP =')
-        _b = _src.find('\nclass App(', _a)
-        if _a >= 0 and _b > _a:
-            exec(_src[_a:_b], globals())
-    except Exception:
-        _UNEB_SUBJECT_LOOKUP = {}
-        _UNEB_AVERAGE_LOOKUP = {}
+    _src = open(DESKTOP_SOURCE, encoding='utf-8').read()
+    _a = _src.find('_UNEB_SUBJECT_LOOKUP =')
+    _b = _src.find('\nclass App(', _a)
+    if _a >= 0 and _b > _a:
+        exec(_src[_a:_b], globals())
 else:
     _UNEB_SUBJECT_LOOKUP = {}
     _UNEB_AVERAGE_LOOKUP = {}
@@ -307,14 +277,14 @@ def report_data(lid, year, term, assessment):
             rows.append({'subject': display_names.get(s['id'], s['name']), 'values': vals, 'total': total, 'grade': g, 'description': d, 'points': p, 'details': details, 'initials': initials})
         aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?', (l['level'], l['class_name'], year, term, assessment)).fetchone()
         comment = c.execute('SELECT * FROM comments WHERE learner_id=? AND assessment_id=?', (lid, aid['id'])).fetchone() if aid else None
-        total_points = get_total_points(*(r['grade'] for r in rows))
-        pts_for_comment = [grade_point(r['grade']) for r in rows if r['grade'] and str(r['grade']).strip()]
+        pts = [r['points'] for r in rows if r['points'] is not None]
+        total_points = sum(pts) if pts else 0
         conduct = (comment['conduct'] or '') if comment else ''
         teacher = (comment['teacher_comment'] or comment['conduct']) if comment else ''
         head = comment['head_comment'] if comment else ''
         if l['level'] == 'A-Level':
-            teacher = teacher or get_class_teacher_comment(total_points or 0, len(pts_for_comment))
-            head = head or get_head_teacher_comment(total_points or 0, len(pts_for_comment))
+            teacher = teacher or get_class_teacher_comment(total_points, len(pts))
+            head = head or get_head_teacher_comment(total_points, len(pts))
         return l, rows, {'teacher_comment': teacher, 'head_comment': head, 'conduct': conduct, 'total_points': total_points}
 
 LOGIN = '''<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>SEESA Login</title><style>*{box-sizing:border-box}body{margin:0;font-family:Arial;background:linear-gradient(135deg,#102b4e,#1769aa);min-height:100vh;display:grid;place-items:center;color:#182b45}.panel{background:white;padding:38px;border-radius:16px;width:min(420px,92vw);box-shadow:0 20px 60px #001a3b55}.brand{font-size:28px;font-weight:800;color:#15385f}.muted{color:#64748b}label{display:block;margin:18px 0 6px}input{width:100%;padding:13px;border:1px solid #ccd6e2;border-radius:8px;font-size:16px}button,.btn{background:#1769aa;color:white;border:0;border-radius:8px;padding:12px 17px;cursor:pointer;text-decoration:none;display:inline-block}.full{width:100%;margin-top:22px}.msg{background:#fff0e8;padding:10px;border-radius:8px;margin:12px 0}.link{color:#1769aa;text-decoration:none;font-size:13px}</style></head><body><form class="panel" method="post"><div class="brand">SEESA</div><p class="muted">REPORT CARD MANAGER</p><h2>Sign in to your school</h2>{% with messages=get_flashed_messages() %}{% for m in messages %}<div class="msg">{{m}}</div>{% endfor %}{% endwith %}<label>Username</label><input name="username" required autofocus><label>Password</label><input type="password" name="password" required><button class="full">Sign in</button><p style="margin-top:14px"><a class="link" href="{{url_for('reset_credentials')}}">Forgot username or password?</a></p><p class="muted" style="font-size:12px">Secure school management portal</p></form></body></html>'''
@@ -591,24 +561,20 @@ def reports():
     return page('Report Cards', body, level=level, cls=cls, year=year, term=term, assess=assess, ls=ls)
 
 def make_pdf(lid, year, term, assessment):
-    try:
-        from reportlab.lib.pagesizes import A4
-        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
-        from reportlab.lib import colors
-        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-        from reportlab.lib.enums import TA_CENTER
-    except ImportError as exc:
-        raise RuntimeError('reportlab is required to generate PDF report cards. Install it with: pip install reportlab') from exc
-
+    from reportlab.lib.pagesizes import A4
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+    from reportlab.lib import colors
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.enums import TA_CENTER
     data = report_data(lid, year, term, assessment)
     if not data: return None
     l, rows, comment = data
     out = io.BytesIO()
     styles = getSampleStyleSheet()
     story = [
-        Paragraph(setting('school_name') or 'SEESA HIGH SCHOOL', styles['Title']),
-        Paragraph(setting('school_address') or '', ParagraphStyle('SeesaAddr', parent=styles['Normal'], alignment=TA_CENTER)),
-        Paragraph(setting('school_motto') or '', ParagraphStyle('SeesaMotto', parent=styles['Normal'], alignment=TA_CENTER)),
+        Paragraph(setting('school_name'), styles['Title']),
+        Paragraph(setting('school_address'), ParagraphStyle('addr', parent=styles['Normal'], alignment=TA_CENTER)),
+        Paragraph(setting('school_motto'), ParagraphStyle('motto', parent=styles['Normal'], alignment=TA_CENTER)),
         Spacer(1, 10),
         Paragraph(f"{term} {year} — {'MID TERM AND END OF TERM' if l['level'] == 'A-Level' else assessment} REPORT CARD", styles['Heading2']),
         Paragraph(f"Learner: {l['first_name']} {l['last_name']} &nbsp;&nbsp; Class: {l['class_name']} &nbsp;&nbsp; Level: {l['level']}", styles['Normal']),
@@ -616,10 +582,10 @@ def make_pdf(lid, year, term, assessment):
         Spacer(1, 10),
     ]
     style_cmds = [
-        ('BACKGROUND', (0, 0), (-1, 0), colors.black),
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#17365D')),
         ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
-        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
         ('GRID', (0, 0), (-1, -1), .4, colors.grey),
+        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#eef3f8')]),
         ('FONTSIZE', (0, 0), (-1, -1), 8),
         ('PADDING', (0, 0), (-1, -1), 6),
     ]
@@ -627,19 +593,18 @@ def make_pdf(lid, year, term, assessment):
         table = [['SUBJECT', 'CODE', 'MID /20', 'END /80', 'TOTAL', 'GRADE', 'REMARK', 'INITIALS']]
         style_cmds.append(('ALIGN', (2, 0), (7, -1), 'CENTER'))
         for r in rows:
-            details = r['details'] or [('', None, None, None)]
             start_row = len(table)
-            paper_count = len(details)
-            for i, d in enumerate(details):
+            paper_count = len(r['details'])
+            for i, d in enumerate(r['details']):
                 table.append([
                     r['subject'] if i == 0 else '',
-                    d[0] or '',
+                    d[0],
                     '' if d[1] is None else f'{d[1]:.1f}',
                     '' if d[2] is None else f'{d[2]:.1f}',
                     '' if d[3] is None else f'{d[3]:.1f}',
                     r['grade'] if i == 0 else '',
-                    r['description'] if i == len(details) - 1 else '',
-                    r['initials'] if i == len(details) - 1 else '',
+                    r['description'] if i == len(r['details']) - 1 else '',
+                    r['initials'] if i == len(r['details']) - 1 else '',
                 ])
             end_row = len(table) - 1
             if paper_count > 1:
@@ -654,7 +619,7 @@ def make_pdf(lid, year, term, assessment):
         style_cmds.append(('ALIGN', (1, 0), (2, -1), 'CENTER'))
         for r in rows:
             row_idx = len(table)
-            table.append([r['subject'], '' if r['total'] is None else f"{r['total']:.1f}", r['grade'] or '', r['description'] or ''])
+            table.append([r['subject'], '' if r['total'] is None else f"{r['total']:.1f}", r['grade'], r['description']])
             style_cmds.append(('FONTSIZE', (2, row_idx), (2, row_idx), 10))
             style_cmds.append(('FONTNAME', (2, row_idx), (2, row_idx), 'Helvetica-Bold'))
         widths = [190, 65, 65, 220]
@@ -664,8 +629,7 @@ def make_pdf(lid, year, term, assessment):
     if l['combination']:
         meta_lines.append(f"Combination: {l['combination']}")
     if l['level'] == 'A-Level':
-        tp = comment.get('total_points')
-        meta_lines.append(f"Total Point: {'N/A' if tp is None else tp}")
+        meta_lines.append(f"Total Point: {comment.get('total_points', 0)}")
     if comment.get('conduct'):
         meta_lines.append(f"Discipline/Conduct: {comment['conduct']}")
     else:
