@@ -139,7 +139,7 @@ def grade_point(grade):
         'D': 3,
         'E': 2,
         'O': 1,
-    }.get(g, 0)
+    }.get(g, 0)[cite: 8]
 
 def get_total_points(*grades):
     total_points = 0
@@ -150,7 +150,7 @@ def get_total_points(*grades):
             total_points += grade_point(g)
     if not has_grade:
         return None
-    return total_points
+    return total_points[cite: 8]
 
 def a_level_mid_contribution(x): return float(x) * .2 if x is not None else None
 def a_level_end_contribution(x): return float(x) * .8 if x is not None else None
@@ -303,8 +303,8 @@ def report_data(lid, year, term, assessment):
             rows.append({'subject': display_names.get(s['id'], s['name']), 'values': vals, 'total': total, 'grade': g, 'description': d, 'points': p, 'details': details, 'initials': initials})
         aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?', (l['level'], l['class_name'], year, term, assessment)).fetchone()
         comment = c.execute('SELECT * FROM comments WHERE learner_id=? AND assessment_id=?', (lid, aid['id'])).fetchone() if aid else None
-        total_points = get_total_points(*(r['grade'] for r in rows))
-        pts_for_comment = [grade_point(r['grade']) for r in rows if r['grade'] and str(r['grade']).strip()]
+        total_points = get_total_points(*(r['grade'] for r in rows))[cite: 8]
+        pts_for_comment = [grade_point(r['grade']) for r in rows if r['grade'] and str(r['grade']).strip()][cite: 8]
         conduct = (comment['conduct'] or '') if comment else ''
         teacher = (comment['teacher_comment'] or comment['conduct']) if comment else ''
         head = comment['head_comment'] if comment else ''
@@ -608,10 +608,10 @@ def make_pdf(lid, year, term, assessment):
         Spacer(1, 10),
     ]
     style_cmds = [
-        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#17365D')),
+        ('BACKGROUND', (0, 0), (-1, 0), colors.black),
         ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
         ('GRID', (0, 0), (-1, -1), .4, colors.grey),
-        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#eef3f8')]),
         ('FONTSIZE', (0, 0), (-1, -1), 8),
         ('PADDING', (0, 0), (-1, -1), 6),
     ]
