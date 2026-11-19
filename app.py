@@ -3,12 +3,17 @@ import sqlite3
 from datetime import date
 from functools import wraps
 
-from flask import Flask, flash, redirect, render_template_string, request, session, url_for
+from flask import Flask, flash, jsonify, redirect, render_template_string, request, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-change-in-production")
 DB_PATH = os.environ.get("DB_PATH", "school.db")
+
+LEVELS = ["O-Level", "A-Level"]
+CLASSES = ["S.1", "S.2", "S.3", "S.4", "S.5", "S.6"]
+TERMS = ["TERM 1", "TERM 2", "TERM 3"]
+ASSESSMENTS = ["MID TERM", "END OF TERM"]
 
 
 def db():
@@ -72,14 +77,12 @@ def init_db():
             """
         )
 
-        # Default admin account if no users exist
         if not c.execute("SELECT 1 FROM users LIMIT 1").fetchone():
             c.execute(
                 "INSERT INTO users(username, password_hash, role, active) VALUES(?,?,?,1)",
                 ("admin", generate_password_hash("admin123"), "admin"),
             )
 
-        # Seed default O-Level and A-Level subjects if none exist
         if not c.execute("SELECT 1 FROM subjects LIMIT 1").fetchone():
             default_subjects = [
                 ("Mathematics", "O-Level", 2),
@@ -89,12 +92,19 @@ def init_db():
                 ("Biology", "O-Level", 2),
                 ("History", "O-Level", 1),
                 ("Geography", "O-Level", 2),
+                ("Christian Religious Education", "O-Level", 1),
+                ("Entrepreneurship", "O-Level", 1),
+                ("ICT", "O-Level", 2),
                 ("General Paper", "A-Level", 1),
                 ("Mathematics", "A-Level", 2),
                 ("Physics", "A-Level", 3),
                 ("Chemistry", "A-Level", 3),
                 ("Biology", "A-Level", 3),
                 ("Economics", "A-Level", 2),
+                ("History", "A-Level", 3),
+                ("Geography", "A-Level", 3),
+                ("Divinity", "A-Level", 2),
+                ("Entrepreneurship", "A-Level", 2),
             ]
             c.executemany(
                 "INSERT OR IGNORE INTO subjects(name, level, paper_count, active) VALUES(?,?,?,1)",
@@ -125,6 +135,19 @@ def ensure_assessment(level, cls, year, term, assess):
         return row["id"]
 
 
+def compute_subject_average(mark_row, paper_count):
+    if not mark_row:
+        return None
+    papers = []
+    for idx in range(1, paper_count + 1):
+        val = mark_row[f"paper{idx}"]
+        if val is not None:
+            papers.append(float(val))
+    if not papers:
+        return None
+    return round(sum(papers) / len(papers), 1)
+
+
 BASE_TEMPLATE = """<!doctype html>
 <html lang="en">
 <head>
@@ -140,10 +163,11 @@ BASE_TEMPLATE = """<!doctype html>
       --border: #e5e7eb;
       --primary: #1d4ed8;
       --primary-hover: #1e40af;
+      --danger: #b91c1c;
       --flash-bg: #eff6ff;
       --flash-border: #bfdbfe;
     }
-    * { box-sizing: border-box; }
+    *, *::before, *::after { box-sizing: border-box; }
     body {
       margin: 0;
       font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
@@ -165,7 +189,7 @@ BASE_TEMPLATE = """<!doctype html>
     nav { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; }
     nav a { color: #d1d5db; text-decoration: none; font-size: 0.92rem; }
     nav a:hover { color: #fff; }
-    .container { max-width: 1120px; margin: 1.5rem auto; padding: 0 1rem; }
+    .container { max-width: 1140px; margin: 1.5rem auto; padding: 0 1rem; }
     .panel {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -189,7 +213,8 @@ BASE_TEMPLATE = """<!doctype html>
       font-size: 0.92rem;
       background: #fff;
     }
-    button {
+    button, .btn {
+      display: inline-block;
       background: var(--primary);
       color: #fff;
       border: none;
@@ -198,9 +223,12 @@ BASE_TEMPLATE = """<!doctype html>
       font-size: 0.92rem;
       font-weight: 600;
       cursor: pointer;
+      text-decoration: none;
     }
-    button:hover { background: var(--primary-hover); }
-    .actions { margin-top: 1rem; display: flex; gap: 0.75rem; }
+    button:hover, .btn:hover { background: var(--primary-hover); }
+    .btn-danger { background: var(--danger); padding: 0.35rem 0.65rem; font-size: 0.82rem; }
+    .btn-danger:hover { background: #991b1b; }
+    .actions { margin-top: 1rem; display: flex; gap: 0.75rem; flex-wrap: wrap; }
     .tablewrap { overflow-x: auto; margin-top: 0.75rem; }
     table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
     th, td { border-bottom: 1px solid var(--border); padding: 0.6rem 0.65rem; text-align: left; }
@@ -215,6 +243,7 @@ BASE_TEMPLATE = """<!doctype html>
       border-radius: 6px;
       margin-bottom: 1rem;
     }
+    .inline-form { display: inline; }
   </style>
 </head>
 <body>
@@ -223,6 +252,7 @@ BASE_TEMPLATE = """<!doctype html>
     {% if session.get('user_id') %}
     <nav>
       <a href="{{ url_for('marks') }}">Marks Entry</a>
+      <a href="{{ url_for('results') }}">Marks Summary</a>
       <a href="{{ url_for('learners') }}">Learners</a>
       <a href="{{ url_for('subjects') }}">Subjects</a>
       <a href="{{ url_for('logout') }}">Logout ({{ session.get('username') }})</a>
@@ -298,11 +328,30 @@ def logout():
 @login_required
 def learners():
     if request.method == "POST":
+        action = request.form.get("action", "add")
+        if action == "deactivate":
+            learner_id = int(request.form["learner_id"])
+            with db() as c:
+                c.execute("UPDATE learners SET active=0 WHERE id=?", (learner_id,))
+            flash("Learner removed from active list.")
+            return redirect(
+                url_for(
+                    "learners",
+                    level=request.form.get("level", "O-Level"),
+                    class_name=request.form.get("class_name", "S.1"),
+                )
+            )
+
         admission_no = request.form.get("admission_no", "").strip() or None
         first_name = request.form.get("first_name", "").strip()
         last_name = request.form.get("last_name", "").strip()
         level = request.form.get("level", "O-Level")
         class_name = request.form.get("class_name", "S.1")
+        if level not in LEVELS:
+            level = "O-Level"
+        if class_name not in CLASSES:
+            class_name = "S.1"
+
         if first_name and last_name:
             with db() as c:
                 c.execute(
@@ -316,6 +365,11 @@ def learners():
 
     level = request.args.get("level", "O-Level")
     cls = request.args.get("class_name", "S.1")
+    if level not in LEVELS:
+        level = "O-Level"
+    if cls not in CLASSES:
+        cls = "S.1"
+
     with db() as c:
         rows = c.execute(
             "SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? ORDER BY first_name, last_name",
@@ -326,6 +380,7 @@ def learners():
 <section class="panel">
   <h3>Add Learner</h3>
   <form method="post" class="grid">
+    <input type="hidden" name="action" value="add">
     <div>
       <label>Admission No</label>
       <input name="admission_no" placeholder="e.g. ADM001">
@@ -341,14 +396,13 @@ def learners():
     <div>
       <label>Level</label>
       <select name="level">
-        <option {{'selected' if level=='O-Level'}}>O-Level</option>
-        <option {{'selected' if level=='A-Level'}}>A-Level</option>
+        {% for x in levels %}<option {{'selected' if level==x}}>{{x}}</option>{% endfor %}
       </select>
     </div>
     <div>
       <label>Class</label>
       <select name="class_name">
-        {% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}
+        {% for x in classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}
       </select>
     </div>
     <div>
@@ -363,34 +417,50 @@ def learners():
     <div>
       <label>Filter Level</label>
       <select name="level" onchange="this.form.submit()">
-        <option {{'selected' if level=='O-Level'}}>O-Level</option>
-        <option {{'selected' if level=='A-Level'}}>A-Level</option>
+        {% for x in levels %}<option {{'selected' if level==x}}>{{x}}</option>{% endfor %}
       </select>
     </div>
     <div>
       <label>Filter Class</label>
       <select name="class_name" onchange="this.form.submit()">
-        {% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}
+        {% for x in classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}
       </select>
     </div>
   </form>
   <div class="tablewrap">
     <table>
-      <tr><th>Name</th><th>Admission No</th><th>Level</th><th>Class</th></tr>
+      <tr><th>Name</th><th>Admission No</th><th>Level</th><th>Class</th><th>Action</th></tr>
       {% for r in rows %}
       <tr>
         <td>{{r.first_name}} {{r.last_name}}</td>
         <td>{{r.admission_no or ''}}</td>
         <td>{{r.level}}</td>
         <td>{{r.class_name}}</td>
+        <td>
+          <form method="post" class="inline-form" onsubmit="return confirm('Remove this learner?');">
+            <input type="hidden" name="action" value="deactivate">
+            <input type="hidden" name="learner_id" value="{{r.id}}">
+            <input type="hidden" name="level" value="{{level}}">
+            <input type="hidden" name="class_name" value="{{cls}}">
+            <button type="submit" class="btn-danger">Remove</button>
+          </form>
+        </td>
       </tr>
       {% else %}
-      <tr><td colspan="4">No learners found for {{level}} {{cls}}.</td></tr>
+      <tr><td colspan="5">No active learners found for {{level}} {{cls}}.</td></tr>
       {% endfor %}
     </table>
   </div>
 </section>"""
-    return page("Learners", body, level=level, cls=cls, rows=rows)
+    return page(
+        "Learners",
+        body,
+        level=level,
+        cls=cls,
+        rows=rows,
+        levels=LEVELS,
+        classes=CLASSES,
+    )
 
 
 @app.route("/subjects", methods=["GET", "POST"])
@@ -399,7 +469,12 @@ def subjects():
     if request.method == "POST":
         name = request.form.get("name", "").strip()
         level = request.form.get("level", "O-Level")
-        paper_count = int(request.form.get("paper_count") or 1)
+        if level not in LEVELS:
+            level = "O-Level"
+        try:
+            paper_count = int(request.form.get("paper_count") or 1)
+        except ValueError:
+            paper_count = 1
         paper_count = max(1, min(3, paper_count))
         if name:
             with db() as c:
@@ -414,6 +489,8 @@ def subjects():
         return redirect(url_for("subjects", level=level))
 
     level = request.args.get("level", "O-Level")
+    if level not in LEVELS:
+        level = "O-Level"
     with db() as c:
         rows = c.execute(
             "SELECT * FROM subjects WHERE active=1 AND level=? ORDER BY name",
@@ -431,8 +508,7 @@ def subjects():
     <div>
       <label>Level</label>
       <select name="level">
-        <option {{'selected' if level=='O-Level'}}>O-Level</option>
-        <option {{'selected' if level=='A-Level'}}>A-Level</option>
+        {% for x in levels %}<option {{'selected' if level==x}}>{{x}}</option>{% endfor %}
       </select>
     </div>
     <div>
@@ -451,8 +527,7 @@ def subjects():
     <div>
       <label>Level</label>
       <select name="level" onchange="this.form.submit()">
-        <option {{'selected' if level=='O-Level'}}>O-Level</option>
-        <option {{'selected' if level=='A-Level'}}>A-Level</option>
+        {% for x in levels %}<option {{'selected' if level==x}}>{{x}}</option>{% endfor %}
       </select>
     </div>
   </form>
@@ -471,7 +546,7 @@ def subjects():
     </table>
   </div>
 </section>"""
-    return page("Subjects", body, level=level, rows=rows)
+    return page("Subjects", body, level=level, rows=rows, levels=LEVELS)
 
 
 @app.route("/marks", methods=["GET", "POST"])
@@ -479,26 +554,66 @@ def subjects():
 def marks():
     level = request.values.get("level", "O-Level")
     cls = request.values.get("class_name", "S.1")
-    year = int(request.values.get("year") or date.today().year)
+    try:
+        year = int(request.values.get("year") or date.today().year)
+    except ValueError:
+        year = date.today().year
     term = request.values.get("term", "TERM 1")
     assess = request.values.get("assessment", "END OF TERM")
     sid = request.values.get("subject_id", "")
+
+    if level not in LEVELS:
+        level = "O-Level"
+    if cls not in CLASSES:
+        cls = "S.1"
+    if term not in TERMS:
+        term = "TERM 1"
+    if assess not in ASSESSMENTS:
+        assess = "END OF TERM"
 
     if request.method == "POST":
         sid = int(request.form["subject_id"])
         aid = ensure_assessment(level, cls, year, term, assess)
         with db() as c:
-            for l in c.execute(
+            learner_ids = c.execute(
                 "SELECT id FROM learners WHERE active=1 AND level=? AND class_name=?",
                 (level, cls),
-            ).fetchall():
+            ).fetchall()
+            for l in learner_ids:
                 vals = []
                 for i in range(1, 4):
                     v = request.form.get(f"m_{l['id']}_{i}", "").strip()
-                    x = float(v) if v else None
-                    if x is not None and not 0 <= x <= 100:
-                        flash("Marks must be between 0 and 100.")
-                        return redirect(request.url)
+                    if v:
+                        try:
+                            x = float(v)
+                        except ValueError:
+                            flash("Marks must be valid numbers between 0 and 100.")
+                            return redirect(
+                                url_for(
+                                    "marks",
+                                    level=level,
+                                    class_name=cls,
+                                    year=year,
+                                    term=term,
+                                    assessment=assess,
+                                    subject_id=sid,
+                                )
+                            )
+                        if not 0 <= x <= 100:
+                            flash("Marks must be between 0 and 100.")
+                            return redirect(
+                                url_for(
+                                    "marks",
+                                    level=level,
+                                    class_name=cls,
+                                    year=year,
+                                    term=term,
+                                    assessment=assess,
+                                    subject_id=sid,
+                                )
+                            )
+                    else:
+                        x = None
                     vals.append(x)
                 c.execute(
                     "INSERT INTO marks(learner_id,subject_id,assessment_id,paper1,paper2,paper3) VALUES(?,?,?,?,?,?) "
@@ -522,12 +637,16 @@ def marks():
         subs = c.execute(
             "SELECT * FROM subjects WHERE level=? AND active=1 ORDER BY name", (level,)
         ).fetchall()
+        # Default to the first active subject of the selected level if none is selected or level changed
+        if subs and (not sid or not any(str(s["id"]) == str(sid) for s in subs)):
+            sid = str(subs[0]["id"])
+
         ls = c.execute(
             "SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? ORDER BY first_name,last_name",
             (level, cls),
         ).fetchall()
         selected = next((s for s in subs if str(s["id"]) == str(sid)), None)
-        if not selected and subs and sid:
+        if not selected and sid:
             sid = ""
         aid = c.execute(
             "SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?",
@@ -550,43 +669,85 @@ def marks():
   <form id="marksFilterForm" method="get" class="grid">
     <div>
       <label>Level</label>
-      <select name="level" onchange="this.form.subject_id.value=''; this.form.submit();">
-        <option {{'selected' if level=='O-Level'}}>O-Level</option>
-        <option {{'selected' if level=='A-Level'}}>A-Level</option>
+      <select name="level" id="levelSelect" onchange="onLevelChange()">
+        {% for x in levels %}<option {{'selected' if level==x}}>{{x}}</option>{% endfor %}
       </select>
     </div>
     <div>
       <label>Class</label>
-      <select name="class_name" onchange="this.form.submit();">
-        {% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}
+      <select name="class_name" id="classSelect" onchange="autoSubmitMarksForm()">
+        {% for x in classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}
       </select>
     </div>
     <div>
       <label>Year</label>
-      <input name="year" type="number" value="{{year}}" onchange="this.form.submit();">
+      <input name="year" type="number" value="{{year}}" onchange="autoSubmitMarksForm()">
     </div>
     <div>
       <label>Term</label>
-      <select name="term" onchange="this.form.submit();">
-        {% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}
+      <select name="term" onchange="autoSubmitMarksForm()">
+        {% for x in terms %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}
       </select>
     </div>
     <div>
       <label>Assessment</label>
-      <select name="assessment" onchange="this.form.submit();">
-        {% for x in ['MID TERM','END OF TERM'] %}<option {{'selected' if assess==x}}>{{x}}</option>{% endfor %}
+      <select name="assessment" onchange="autoSubmitMarksForm()">
+        {% for x in assessments %}<option {{'selected' if assess==x}}>{{x}}</option>{% endfor %}
       </select>
     </div>
     <div>
       <label>Subject</label>
-      <select name="subject_id" onchange="this.form.submit();">
-        <option value="">-- Select subject ({{subs|length}} available) --</option>
+      <select name="subject_id" id="subjectSelect" onchange="autoSubmitMarksForm()">
+        {% if not subs %}<option value="">-- No active subjects --</option>{% endif %}
         {% for s in subs %}<option value="{{s.id}}" {{'selected' if sid|string==s.id|string}}>{{s.name}}</option>{% endfor %}
       </select>
     </div>
     <noscript><div style="align-self:end"><button>Load learners</button></div></noscript>
   </form>
 </section>
+
+<script>
+function autoSubmitMarksForm() {
+  document.getElementById('marksFilterForm').submit();
+}
+
+async function onLevelChange() {
+  const level = document.getElementById('levelSelect').value;
+  const classSelect = document.getElementById('classSelect');
+  const subjectSelect = document.getElementById('subjectSelect');
+
+  if (level === 'A-Level' && !['S.5', 'S.6'].includes(classSelect.value)) {
+    classSelect.value = 'S.5';
+  } else if (level === 'O-Level' && ['S.5', 'S.6'].includes(classSelect.value)) {
+    classSelect.value = 'S.1';
+  }
+
+  try {
+    const resp = await fetch(`/api/subjects?level=${encodeURIComponent(level)}`);
+    if (resp.ok) {
+      const subjects = await resp.json();
+      subjectSelect.innerHTML = '';
+      if (subjects.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = '-- No active subjects --';
+        subjectSelect.appendChild(opt);
+      } else {
+        subjects.forEach(s => {
+          const opt = document.createElement('option');
+          opt.value = s.id;
+          opt.textContent = s.name;
+          subjectSelect.appendChild(opt);
+        });
+      }
+    }
+  } catch (err) {
+    console.error('Error loading subjects:', err);
+  }
+
+  autoSubmitMarksForm();
+}
+</script>
 
 {% if selected %}
 <form method="post">
@@ -597,7 +758,7 @@ def marks():
   <input type="hidden" name="assessment" value="{{assess}}">
   <input type="hidden" name="subject_id" value="{{selected.id}}">
   <section class="panel">
-    <h3>{{selected.name}} — {{level}} {{cls}} ({{term}} {{year}} · {{assess}})</h3>
+    <h3>{{selected.name}} — {{level}} {{cls}} ({{term}} {{year}} · {{assess}} · {{ls|length}} Learners)</h3>
     <div class="tablewrap">
       <table>
         <tr>
@@ -616,13 +777,15 @@ def marks():
         {% endfor %}
       </table>
     </div>
+    {% if ls %}
     <div class="actions"><button>Save marks</button></div>
+    {% endif %}
   </section>
 </form>
 {% else %}
 <section class="panel">
   <h3>Retrieved learners for {{level}} {{cls}} ({{ls|length}})</h3>
-  <p class="muted small">{{term}} {{year}} · {{assess}} — Select a subject above to enter or edit marks.</p>
+  <p class="muted small">{{term}} {{year}} · {{assess}} — No active subjects configured for {{level}}. Add subjects in the Subjects tab to enter marks.</p>
   <div class="tablewrap">
     <table>
       <tr><th>Learner</th><th>Admission</th><th>Class</th><th>Level</th></tr>
@@ -649,6 +812,157 @@ def marks():
         selected=selected,
         ls=ls,
         existing=existing,
+        levels=LEVELS,
+        classes=CLASSES,
+        terms=TERMS,
+        assessments=ASSESSMENTS,
+    )
+
+
+@app.route("/api/subjects")
+@login_required
+def api_subjects():
+    level = request.args.get("level", "O-Level")
+    if level not in LEVELS:
+        level = "O-Level"
+    with db() as c:
+        subs = c.execute(
+            "SELECT id, name, paper_count FROM subjects WHERE level=? AND active=1 ORDER BY name",
+            (level,),
+        ).fetchall()
+    return jsonify([dict(s) for s in subs])
+
+
+@app.route("/results")
+@login_required
+def results():
+    level = request.args.get("level", "O-Level")
+    cls = request.args.get("class_name", "S.1")
+    try:
+        year = int(request.args.get("year") or date.today().year)
+    except ValueError:
+        year = date.today().year
+    term = request.args.get("term", "TERM 1")
+    assess = request.args.get("assessment", "END OF TERM")
+
+    if level not in LEVELS:
+        level = "O-Level"
+    if cls not in CLASSES:
+        cls = "S.1"
+    if term not in TERMS:
+        term = "TERM 1"
+    if assess not in ASSESSMENTS:
+        assess = "END OF TERM"
+
+    with db() as c:
+        subs = c.execute(
+            "SELECT * FROM subjects WHERE level=? AND active=1 ORDER BY name", (level,)
+        ).fetchall()
+        ls = c.execute(
+            "SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? ORDER BY first_name, last_name",
+            (level, cls),
+        ).fetchall()
+        aid = c.execute(
+            "SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?",
+            (level, cls, year, term, assess),
+        ).fetchone()
+        mark_map = {}
+        if aid:
+            for r in c.execute(
+                "SELECT * FROM marks WHERE assessment_id=?", (aid["id"],)
+            ).fetchall():
+                mark_map[(r["learner_id"], r["subject_id"])] = r
+
+    matrix = []
+    for l in ls:
+        sub_avgs = []
+        valid_scores = []
+        for s in subs:
+            avg = compute_subject_average(mark_map.get((l["id"], s["id"])), s["paper_count"])
+            sub_avgs.append(avg)
+            if avg is not None:
+                valid_scores.append(avg)
+        overall_avg = round(sum(valid_scores) / len(valid_scores), 1) if valid_scores else None
+        matrix.append(
+            {
+                "learner": l,
+                "averages": sub_avgs,
+                "overall": overall_avg,
+            }
+        )
+
+    body = """<h1>Marks Summary</h1>
+<section class="panel">
+  <form method="get" class="grid">
+    <div>
+      <label>Level</label>
+      <select name="level" onchange="this.form.submit()">
+        {% for x in levels %}<option {{'selected' if level==x}}>{{x}}</option>{% endfor %}
+      </select>
+    </div>
+    <div>
+      <label>Class</label>
+      <select name="class_name" onchange="this.form.submit()">
+        {% for x in classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}
+      </select>
+    </div>
+    <div>
+      <label>Year</label>
+      <input name="year" type="number" value="{{year}}" onchange="this.form.submit()">
+    </div>
+    <div>
+      <label>Term</label>
+      <select name="term" onchange="this.form.submit()">
+        {% for x in terms %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}
+      </select>
+    </div>
+    <div>
+      <label>Assessment</label>
+      <select name="assessment" onchange="this.form.submit()">
+        {% for x in assessments %}<option {{'selected' if assess==x}}>{{x}}</option>{% endfor %}
+      </select>
+    </div>
+  </form>
+</section>
+
+<section class="panel">
+  <h3>{{level}} {{cls}} — {{term}} {{year}} · {{assess}}</h3>
+  <div class="tablewrap">
+    <table>
+      <tr>
+        <th>Learner</th>
+        {% for s in subs %}<th>{{s.name}}</th>{% endfor %}
+        <th>Average</th>
+      </tr>
+      {% for row in matrix %}
+      <tr>
+        <td>{{row.learner.first_name}} {{row.learner.last_name}}</td>
+        {% for avg in row.averages %}
+        <td>{{ avg if avg is not none else '-' }}</td>
+        {% endfor %}
+        <td><strong>{{ row.overall if row.overall is not none else '-' }}</strong></td>
+      </tr>
+      {% else %}
+      <tr><td colspan="{{ subs|length + 2 }}">No active learners found for {{level}} {{cls}}.</td></tr>
+      {% endfor %}
+    </table>
+  </div>
+</section>"""
+
+    return page(
+        "Marks Summary",
+        body,
+        level=level,
+        cls=cls,
+        year=year,
+        term=term,
+        assess=assess,
+        subs=subs,
+        matrix=matrix,
+        levels=LEVELS,
+        classes=CLASSES,
+        terms=TERMS,
+        assessments=ASSESSMENTS,
     )
 
 
