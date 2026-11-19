@@ -1,15 +1,19 @@
 services:
   - type: web
-    name: seesa-report-manager-desktop
+    name: seesa-report-card-manager
     runtime: docker
     plan: starter
-    dockerfilePath: ./Dockerfile
-    dockerContext: .
     healthCheckPath: /healthz
-    envVars:
-      - key: VNC_PASSWORD
-        sync: false
     disk:
-      name: seesa-school-data
+      name: seesa-data
       mountPath: /var/data
       sizeGB: 1
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: ADMIN_USERNAME
+        value: admin
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: SEESA_DATA_DIR
+        value: /var/data

@@ -1,14 +1,12 @@
-FROM debian:bookworm-slim
-ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-tk python3-reportlab python3-openpyxl python3-xlrd \
-    xvfb x11-utils fluxbox x11vnc novnc websockify nginx apache2-utils \
-    ca-certificates fonts-liberation \
-    && rm -rf /var/lib/apt/lists/*
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py /app/app.py
+COPY desktop_app.py /app/desktop_app.py
+# Keep the original seed database available for first-time deployments.
 COPY seesa_reports.db /app/seesa_reports.db
-COPY start.sh /app/start.sh
-RUN chmod +x /app/start.sh
+RUN mkdir -p /var/data
 EXPOSE 10000
-CMD ["/app/start.sh"]
+CMD ["sh","-c","gunicorn --workers 2 --threads 4 --timeout 120 --bind 0.0.0.0:${PORT:-10000} app:app"]
