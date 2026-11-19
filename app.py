@@ -629,8 +629,8 @@ def make_pdf(lid, year, term, assessment):
                     '' if d[2] is None else f'{d[2]:.1f}',
                     '' if d[3] is None else f'{d[3]:.1f}',
                     r['grade'] if i == 0 else '',
-                    r['description'] if i == len(r['details']) - 1 else '',
-                    r['initials'] if i == len(r['details']) - 1 else '',
+                    r['description'] if i == 0 else '',
+                    r['initials'] if i == 0 else '',
                 ])
             end_row = len(table) - 1
             if paper_count > 1:
@@ -639,6 +639,11 @@ def make_pdf(lid, year, term, assessment):
                 style_cmds.append(('SPAN', (5, start_row), (5, end_row)))
                 style_cmds.append(('VALIGN', (5, start_row), (5, end_row), 'MIDDLE'))
                 style_cmds.append(('ALIGN', (5, start_row), (5, end_row), 'CENTER'))
+                style_cmds.append(('SPAN', (6, start_row), (6, end_row)))
+                style_cmds.append(('VALIGN', (6, start_row), (6, end_row), 'MIDDLE'))
+                style_cmds.append(('SPAN', (7, start_row), (7, end_row)))
+                style_cmds.append(('VALIGN', (7, start_row), (7, end_row), 'MIDDLE'))
+                style_cmds.append(('ALIGN', (7, start_row), (7, end_row), 'CENTER'))
             style_cmds.append(('FONTSIZE', (5, start_row), (5, end_row), 14))
             style_cmds.append(('FONTNAME', (5, start_row), (5, end_row), 'Helvetica-Bold'))
         widths = [115, 55, 52, 52, 50, 42, 136, 40]
