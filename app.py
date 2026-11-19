@@ -34,6 +34,36 @@ ADMIN_USER = os.environ.get('ADMIN_USERNAME', 'admin')
 ADMIN_HASH = generate_password_hash(os.environ.get('ADMIN_PASSWORD', '')) if os.environ.get('ADMIN_PASSWORD') else None
 RECOVERY_KEY = os.environ.get('RESET_KEY') or os.environ.get('SECRET_KEY', '')
 
+ARTS_REPORT_SUBJECTS = [
+    ('General Paper', ['general paper', 'gp']),
+    ('Subsidiary ICT', ['subsidiary ict', 'sub ict', 'ict']),
+    ('Sub Mathematics', ['sub mathematics', 'subsidiary mathematics', 'sub math', 'subsidiary math']),
+    ('Economics', ['economics']),
+    ('History', ['history']),
+    ('Christian Religious Education', ['christian religious education', 'cre']),
+    ('Islamic Religious Education', ['islamic religious education', 'ire']),
+    ('Geography', ['geography']),
+    ('Fine Art', ['fine art', 'art']),
+    ('Entrepreneurship', ['entrepreneurship']),
+    ('Luganda', ['luganda']),
+    ('Literature in English', ['literature in english', 'literature']),
+]
+
+SCIENCE_REPORT_SUBJECTS = [
+    ('General Paper', ['general paper', 'gp']),
+    ('Subsidiary ICT', ['subsidiary ict', 'sub ict', 'ict']),
+    ('Sub Mathematics', ['sub mathematics', 'subsidiary mathematics', 'sub math', 'subsidiary math']),
+    ('Mathematics', ['mathematics', 'maths', 'mathematics (principal)']),
+    ('Physics', ['physics']),
+    ('Chemistry', ['chemistry']),
+    ('Biology', ['biology']),
+    ('Geography', ['geography']),
+    ('Fine Art', ['fine art', 'art']),
+    ('Entrepreneurship', ['entrepreneurship']),
+    ('Economics', ['economics']),
+    ('Agriculture', ['agriculture', 'agricultural science']),
+]
+
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS learners(id INTEGER PRIMARY KEY AUTOINCREMENT,level TEXT NOT NULL CHECK(level IN ('A-Level','O-Level')),class_name TEXT NOT NULL,stream TEXT DEFAULT '',admission_no TEXT,index_no TEXT,first_name TEXT NOT NULL,last_name TEXT DEFAULT '',gender TEXT DEFAULT '',year INTEGER,combination TEXT DEFAULT '',guardian TEXT DEFAULT '',phone TEXT DEFAULT '',active INTEGER DEFAULT 1);
@@ -164,28 +194,39 @@ def grade_for(learner, subject, mark):
         if mark >= t: return g, d, p
     return ('', '', None)
 
+def _filter_stream_subjects(subs, stream_order, selected_ids=None):
+    by = {x['name'].strip().casefold(): x for x in subs}
+    ordered = []
+    display_names = {}
+    used_ids = set()
+    for label, aliases in stream_order:
+        found = next((by[a] for a in aliases if a in by and by[a]['id'] not in used_ids), None)
+        if found:
+            if selected_ids is not None:
+                is_gp = label.casefold() == 'general paper'
+                if found['id'] not in selected_ids and not is_gp:
+                    continue
+            ordered.append(found)
+            display_names[found['id']] = label
+            used_ids.add(found['id'])
+    return ordered, display_names
+
 def report_data(lid, year, term, assessment):
     with db() as c:
         l = c.execute('SELECT * FROM learners WHERE id=?', (lid,)).fetchone()
         if not l: return None
         subs = c.execute('SELECT * FROM subjects WHERE level=? AND active=1 ORDER BY name', (l['level'],)).fetchall()
+        chosen_rows = c.execute('SELECT subject_id FROM learner_subjects WHERE learner_id=?', (lid,)).fetchall()
+        selected_ids = {r['subject_id'] for r in chosen_rows} if chosen_rows else None
         display_names = {}
-        if l['level'] == 'A-Level' and (l['stream'] or '').strip().casefold() == 'arts':
-            order = [('General Paper', ['general paper']), ('Subsidiary ICT', ['subsidiary ict', 'ict']), ('Sub Mathematics', ['sub mathematics', 'subsidiary mathematics', 'mathematics']), ('Economics', ['economics']), ('History', ['history']), ('Christian Religious Education', ['christian religious education', 'cre']), ('Islamic Religious Education', ['islamic religious education', 'ire']), ('Geography', ['geography']), ('Fine Art', ['fine art', 'art']), ('Entrepreneurship', ['entrepreneurship']), ('Luganda', ['luganda']), ('Literature in English', ['literature in english', 'literature'])]
-            by = {x['name'].strip().casefold(): x for x in subs}
-            ordered = []
-            for label, aliases in order:
-                found = next((by[a] for a in aliases if a in by), None)
-                if found: ordered.append(found); display_names[found['id']] = label
-            subs = ordered
-        elif l['level'] == 'A-Level' and (l['stream'] or '').strip().casefold() in ('science', 'sciences'):
-            order = [('General Paper', ['general paper', 'gp']), ('Subsidiary ICT', ['subsidiary ict', 'ict']), ('Sub Mathematics', ['sub mathematics', 'subsidiary mathematics', 'subsidiary maths']), ('Mathematics', ['mathematics', 'maths', 'mathematics (principal)']), ('Physics', ['physics']), ('Chemistry', ['chemistry']), ('Biology', ['biology']), ('Geography', ['geography']), ('Fine Art', ['fine art', 'art']), ('Entrepreneurship', ['entrepreneurship']), ('Economics', ['economics']), ('Agriculture', ['agriculture', 'agricultural science'])]
-            by = {x['name'].strip().casefold(): x for x in subs}
-            ordered = []
-            for label, aliases in order:
-                found = next((by[a] for a in aliases if a in by), None)
-                if found: ordered.append(found); display_names[found['id']] = label
-            subs = ordered
+        stream = (l['stream'] or '').strip().casefold()
+        if l['level'] == 'A-Level' and stream == 'arts':
+            subs, display_names = _filter_stream_subjects(subs, ARTS_REPORT_SUBJECTS, selected_ids)
+        elif l['level'] == 'A-Level' and stream in ('science', 'sciences'):
+            subs, display_names = _filter_stream_subjects(subs, SCIENCE_REPORT_SUBJECTS, selected_ids)
+        elif selected_ids is not None:
+            subs = [s for s in subs if s['id'] in selected_ids]
+
         rows = []
         for s in subs:
             details = []
