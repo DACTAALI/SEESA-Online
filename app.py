@@ -278,12 +278,14 @@ def report_data(lid, year, term, assessment):
         aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?', (l['level'], l['class_name'], year, term, assessment)).fetchone()
         comment = c.execute('SELECT * FROM comments WHERE learner_id=? AND assessment_id=?', (lid, aid['id'])).fetchone() if aid else None
         pts = [r['points'] for r in rows if r['points'] is not None]
+        total_points = sum(pts) if pts else 0
+        conduct = (comment['conduct'] or '') if comment else ''
         teacher = (comment['teacher_comment'] or comment['conduct']) if comment else ''
         head = comment['head_comment'] if comment else ''
         if l['level'] == 'A-Level':
-            teacher = teacher or get_class_teacher_comment(sum(pts), len(pts))
-            head = head or get_head_teacher_comment(sum(pts), len(pts))
-        return l, rows, {'teacher_comment': teacher, 'head_comment': head}
+            teacher = teacher or get_class_teacher_comment(total_points, len(pts))
+            head = head or get_head_teacher_comment(total_points, len(pts))
+        return l, rows, {'teacher_comment': teacher, 'head_comment': head, 'conduct': conduct, 'total_points': total_points}
 
 LOGIN = '''<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>SEESA Login</title><style>*{box-sizing:border-box}body{margin:0;font-family:Arial;background:linear-gradient(135deg,#102b4e,#1769aa);min-height:100vh;display:grid;place-items:center;color:#182b45}.panel{background:white;padding:38px;border-radius:16px;width:min(420px,92vw);box-shadow:0 20px 60px #001a3b55}.brand{font-size:28px;font-weight:800;color:#15385f}.muted{color:#64748b}label{display:block;margin:18px 0 6px}input{width:100%;padding:13px;border:1px solid #ccd6e2;border-radius:8px;font-size:16px}button,.btn{background:#1769aa;color:white;border:0;border-radius:8px;padding:12px 17px;cursor:pointer;text-decoration:none;display:inline-block}.full{width:100%;margin-top:22px}.msg{background:#fff0e8;padding:10px;border-radius:8px;margin:12px 0}.link{color:#1769aa;text-decoration:none;font-size:13px}</style></head><body><form class="panel" method="post"><div class="brand">SEESA</div><p class="muted">REPORT CARD MANAGER</p><h2>Sign in to your school</h2>{% with messages=get_flashed_messages() %}{% for m in messages %}<div class="msg">{{m}}</div>{% endfor %}{% endwith %}<label>Username</label><input name="username" required autofocus><label>Password</label><input type="password" name="password" required><button class="full">Sign in</button><p style="margin-top:14px"><a class="link" href="{{url_for('reset_credentials')}}">Forgot username or password?</a></p><p class="muted" style="font-size:12px">Secure school management portal</p></form></body></html>'''
 
@@ -388,7 +390,7 @@ def learners():
         return redirect(url_for('learners'))
     with db() as c:
         rows = c.execute('SELECT * FROM learners WHERE active=1 ORDER BY class_name,first_name,last_name').fetchall()
-    body = '''<h1>Learner register</h1><section class="panel"><h3>Register learner</h3><form method="post"><div class="grid"><div><label>First name *</label><input name="first_name" required></div><div><label>Last name</label><input name="last_name"></div><div><label>Level</label><select name="level"><option>O-Level</option><option>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}<option>{{x}}</option>{% endfor %}</select></div><div><label>Stream</label><input name="stream" placeholder="Science / Arts"></div><div><label>Gender</label><select name="gender"><option></option><option>Male</option><option>Female</option></select></div><div><label>Admission number</label><input name="admission_no"></div><div><label>Index number</label><input name="index_no"></div><div><label>Year</label><input name="year" type="number" value="{{year}}"></div><div><label>Combination</label><input name="combination"></div><div><label>Guardian</label><input name="guardian"></div><div><label>Phone</label><input name="phone"></div></div><div class="actions"><button>Save learner</button></div></form></section><section class="panel"><h3>Import learners (CSV)</h3><form method="post" action="{{url_for('import_learners')}}" enctype="multipart/form-data"><input type="file" name="file" accept=".csv,.xlsx,.xls" required><button>Import file</button></form><p class="muted small">Imports match admission number, index number, or learner name and update existing records without overwriting fields with blank cells.</p></section><section class="panel"><h3>Learners ({{rows|length}})</h3><form method="get" class="grid"><div><label>Search name / admission</label><input name="q" value="{{q}}"></div><div><label>Class</label><select name="class"><option value="">All</option>{% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}<option {{'selected' if x==cls else ''}}>{{x}}</option>{% endfor %}</select></div><div><label>Level</label><select name="level"><option value="">All</option><option {{'selected' if level=='O-Level' else ''}}>O-Level</option><option {{'selected' if level=='A-Level' else ''}}>A-Level</option></select></div><div style="align-self:end"><button>Filter</button></div></form><div class="tablewrap"><table><tr><th>Name</th><th>Level</th><th>Class</th><th>Admission</th><th>Combination</th><th></th></tr>{% for l in rows %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.combination or ''}}</td><td><a href="{{url_for('edit_learner',lid=l.id)}}">Edit</a> · {% if l.level=='A-Level' %}<a href="{{url_for('learner_subjects',lid=l.id)}}">Subjects</a> · {% endif %}<form class="inline" method="post" action="{{url_for('delete_learner',lid=l.id)}}" onsubmit="return confirm('Delete this learner?')"><button class="secondary">Delete</button></form></td></tr>{% else %}<tr><td colspan="6">No matching learners.</td></tr>{% endfor %}</table></div></section>'''
+    body = '''<h1>Learner register</h1><section class="panel"><h3>Register learner</h3><form method="post"><div class="grid"><div><label>First name *</label><input name="first_name" required></div><div><label>Last name</label><input name="last_name"></div><div><label>Level</label><select name="level"><option>O-Level</option><option>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}<option>{{x}}</option>{% endfor %}</select></div><div><label>Stream</label><select name="stream"><option value=""></option><option>Sciences</option><option>Arts</option></select></div><div><label>Gender</label><select name="gender"><option></option><option>Male</option><option>Female</option></select></div><div><label>Admission number</label><input name="admission_no"></div><div><label>Index number</label><input name="index_no"></div><div><label>Year</label><input name="year" type="number" value="{{year}}"></div><div><label>Combination</label><input name="combination"></div><div><label>Guardian</label><input name="guardian"></div><div><label>Phone</label><input name="phone"></div></div><div class="actions"><button>Save learner</button></div></form></section><section class="panel"><h3>Import learners (CSV)</h3><form method="post" action="{{url_for('import_learners')}}" enctype="multipart/form-data"><input type="file" name="file" accept=".csv,.xlsx,.xls" required><button>Import file</button></form><p class="muted small">Imports match admission number, index number, or learner name and update existing records without overwriting fields with blank cells.</p></section><section class="panel"><h3>Learners ({{rows|length}})</h3><form method="get" class="grid"><div><label>Search name / admission</label><input name="q" value="{{q}}"></div><div><label>Class</label><select name="class"><option value="">All</option>{% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}<option {{'selected' if x==cls else ''}}>{{x}}</option>{% endfor %}</select></div><div><label>Level</label><select name="level"><option value="">All</option><option {{'selected' if level=='O-Level' else ''}}>O-Level</option><option {{'selected' if level=='A-Level' else ''}}>A-Level</option></select></div><div style="align-self:end"><button>Filter</button></div></form><div class="tablewrap"><table><tr><th>Name</th><th>Level</th><th>Class</th><th>Admission</th><th>Combination</th><th></th></tr>{% for l in rows %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.combination or ''}}</td><td><a href="{{url_for('edit_learner',lid=l.id)}}">Edit</a> · {% if l.level=='A-Level' %}<a href="{{url_for('learner_subjects',lid=l.id)}}">Subjects</a> · {% endif %}<form class="inline" method="post" action="{{url_for('delete_learner',lid=l.id)}}" onsubmit="return confirm('Delete this learner?')"><button class="secondary">Delete</button></form></td></tr>{% else %}<tr><td colspan="6">No matching learners.</td></tr>{% endfor %}</table></div></section>'''
     q = request.args.get('q', '').strip()
     cls = request.args.get('class', '')
     level = request.args.get('level', '')
@@ -409,9 +411,12 @@ def edit_learner(lid):
             c.execute('UPDATE learners SET level=?,class_name=?,stream=?,admission_no=?,index_no=?,first_name=?,last_name=?,gender=?,year=?,combination=?,guardian=?,phone=? WHERE id=?', (f['level'], f['class_name'], f.get('stream', ''), f.get('admission_no', ''), f.get('index_no', ''), f['first_name'], f.get('last_name', ''), f.get('gender', ''), int(f.get('year') or date.today().year), f.get('combination', ''), f.get('guardian', ''), f.get('phone', ''), lid))
         flash('Learner updated.')
         return redirect(url_for('learners'))
-    body = '''<h1>Edit learner</h1><section class="panel"><form method="post"><div class="grid">{% for key,label in fields %}<div><label>{{label}}</label>{% if key=='level' %}<select name="level"><option {{'selected' if r.level=='O-Level'}}>O-Level</option><option {{'selected' if r.level=='A-Level'}}>A-Level</option></select>{% elif key=='class_name' %}<select name="class_name">{% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}<option {{'selected' if r.class_name==x}}>{{x}}</option>{% endfor %}</select>{% else %}<input name="{{key}}" value="{{r[key] or ''}}">{% endif %}</div>{% endfor %}</div><div class="actions"><button>Save changes</button><a class="btn secondary" href="{{url_for('learners')}}">Cancel</a></div></form></section>'''
+    body = '''<h1>Edit learner</h1><section class="panel"><form method="post"><div class="grid">{% for key,label in fields %}<div><label>{{label}}</label>{% if key=='level' %}<select name="level"><option {{'selected' if r.level=='O-Level'}}>O-Level</option><option {{'selected' if r.level=='A-Level'}}>A-Level</option></select>{% elif key=='class_name' %}<select name="class_name">{% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}<option {{'selected' if r.class_name==x}}>{{x}}</option>{% endfor %}</select>{% elif key=='stream' %}<select name="stream"><option value=""></option>{% for x in stream_options %}<option {{'selected' if (r.stream or '').casefold()==x.casefold()}}>{{x}}</option>{% endfor %}</select>{% else %}<input name="{{key}}" value="{{r[key] or ''}}">{% endif %}</div>{% endfor %}</div><div class="actions"><button>Save changes</button><a class="btn secondary" href="{{url_for('learners')}}">Cancel</a></div></form></section>'''
     fields = [('first_name', 'First name'), ('last_name', 'Last name'), ('level', 'Level'), ('class_name', 'Class'), ('stream', 'Stream'), ('admission_no', 'Admission number'), ('index_no', 'Index number'), ('gender', 'Gender'), ('year', 'Year'), ('combination', 'Combination'), ('guardian', 'Guardian'), ('phone', 'Phone')]
-    return page('Edit learner', body, r=r, fields=fields)
+    stream_options = ['Sciences', 'Arts']
+    if r['stream'] and r['stream'].casefold() not in {'sciences', 'science', 'arts'}:
+        stream_options.append(r['stream'])
+    return page('Edit learner', body, r=r, fields=fields, stream_options=stream_options)
 
 @app.route('/learners/<int:lid>/delete', methods=['POST'])
 @login_required
@@ -556,7 +561,7 @@ def reports():
     return page('Report Cards', body, level=level, cls=cls, year=year, term=term, assess=assess, ls=ls)
 
 def make_pdf(lid, year, term, assessment):
-    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.pagesizes import A4
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
     from reportlab.lib import colors
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -576,21 +581,70 @@ def make_pdf(lid, year, term, assessment):
         Paragraph(f"Admission: {l['admission_no'] or ''} &nbsp;&nbsp; Index: {l['index_no'] or ''} &nbsp;&nbsp; Gender: {l['gender'] or ''}", styles['Normal']),
         Spacer(1, 10),
     ]
+    style_cmds = [
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#17365D')),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+        ('GRID', (0, 0), (-1, -1), .4, colors.grey),
+        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#eef3f8')]),
+        ('FONTSIZE', (0, 0), (-1, -1), 8),
+        ('PADDING', (0, 0), (-1, -1), 6),
+    ]
     if l['level'] == 'A-Level':
         table = [['SUBJECT', 'CODE', 'MID /20', 'END /80', 'TOTAL', 'GRADE', 'REMARK', 'INITIALS']]
         for r in rows:
+            start_row = len(table)
+            paper_count = len(r['details'])
             for i, d in enumerate(r['details']):
-                table.append([r['subject'] if i == 0 else '', d[0], '' if d[1] is None else f'{d[1]:.1f}', '' if d[2] is None else f'{d[2]:.1f}', '' if d[3] is None else f'{d[3]:.1f}', r['grade'] if i == len(r['details']) - 1 else '', r['description'] if i == len(r['details']) - 1 else '', r['initials'] if i == len(r['details']) - 1 else ''])
-        widths = [95, 55, 50, 50, 48, 38, 125, 45]
+                table.append([
+                    r['subject'] if i == 0 else '',
+                    d[0],
+                    '' if d[1] is None else f'{d[1]:.1f}',
+                    '' if d[2] is None else f'{d[2]:.1f}',
+                    '' if d[3] is None else f'{d[3]:.1f}',
+                    r['grade'] if i == 0 else '',
+                    r['description'] if i == len(r['details']) - 1 else '',
+                    r['initials'] if i == len(r['details']) - 1 else '',
+                ])
+            end_row = len(table) - 1
+            if paper_count > 1:
+                style_cmds.append(('SPAN', (5, start_row), (5, end_row)))
+                style_cmds.append(('VALIGN', (5, start_row), (5, end_row), 'MIDDLE'))
+                style_cmds.append(('ALIGN', (5, start_row), (5, end_row), 'CENTER'))
+            style_cmds.append(('FONTSIZE', (5, start_row), (5, end_row), 11))
+            style_cmds.append(('FONTNAME', (5, start_row), (5, end_row), 'Helvetica-Bold'))
+        widths = [115, 55, 52, 52, 50, 42, 136, 40]
     else:
         table = [['SUBJECT', 'MARK', 'GRADE', 'TEACHER REMARKS']]
         for r in rows:
+            row_idx = len(table)
             table.append([r['subject'], '' if r['total'] is None else f"{r['total']:.1f}", r['grade'], r['description']])
+            style_cmds.append(('FONTSIZE', (2, row_idx), (2, row_idx), 10))
+            style_cmds.append(('FONTNAME', (2, row_idx), (2, row_idx), 'Helvetica-Bold'))
         widths = [190, 65, 65, 220]
     t = Table(table, colWidths=widths, repeatRows=1)
-    t.setStyle(TableStyle([('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#17365D')), ('TEXTCOLOR', (0, 0), (-1, 0), colors.white), ('GRID', (0, 0), (-1, -1), .4, colors.grey), ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, colors.HexColor('#eef3f8')]), ('FONTSIZE', (0, 0), (-1, -1), 8), ('PADDING', (0, 0), (-1, -1), 6)]))
-    story += [t, Spacer(1, 10), Paragraph('Class teacher: ' + (comment['teacher_comment'] or ''), styles['Normal']), Paragraph('Head teacher: ' + (comment['head_comment'] or ''), styles['Normal']), Spacer(1, 20), Paragraph('Class Teacher: ____________________________', styles['Normal']), Spacer(1, 10), Paragraph('Head Teacher: ____________________________', styles['Normal'])]
-    SimpleDocTemplate(out, pagesize=landscape(A4) if l['level'] == 'A-Level' else A4, rightMargin=25, leftMargin=25, topMargin=25, bottomMargin=25).build(story)
+    t.setStyle(TableStyle(style_cmds))
+    meta_lines = []
+    if l['combination']:
+        meta_lines.append(f"Combination: {l['combination']}")
+    if l['level'] == 'A-Level':
+        meta_lines.append(f"Total Point: {comment.get('total_points', 0)}")
+    if comment.get('conduct'):
+        meta_lines.append(f"Discipline/Conduct: {comment['conduct']}")
+    else:
+        meta_lines.append("Discipline/Conduct: ____________________________")
+    story += [
+        t,
+        Spacer(1, 10),
+        Paragraph(' &nbsp;&nbsp;&nbsp; '.join(meta_lines), styles['Normal']),
+        Spacer(1, 8),
+        Paragraph('Class teacher: ' + (comment['teacher_comment'] or ''), styles['Normal']),
+        Paragraph('Head teacher: ' + (comment['head_comment'] or ''), styles['Normal']),
+        Spacer(1, 20),
+        Paragraph('Class Teacher: ____________________________', styles['Normal']),
+        Spacer(1, 10),
+        Paragraph('Head Teacher: ____________________________', styles['Normal']),
+    ]
+    SimpleDocTemplate(out, pagesize=A4, rightMargin=25, leftMargin=25, topMargin=25, bottomMargin=25).build(story)
     out.seek(0)
     return out
 
