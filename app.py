@@ -695,6 +695,191 @@ def reports():
     body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level" onchange="this.form.submit()"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name" onchange="this.form.submit()">{% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year" onchange="this.form.submit()">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term" onchange="this.form.submit()">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment" onchange="this.form.submit()">{% for x in ['MID TERM','END OF TERM'] %}<option {{'selected' if assess==x}}>{{x}}</option>{% endfor %}</select></div><div style="align-self:end"><button>Show class</button></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a></div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>Level</th><th>Class</th><th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a></td></tr>{% endfor %}</table></div></section>'''
     return page('Report Cards', body, level=level, cls=cls, year=year, years=list(range(2026, 2051)), term=term, assess=assess, ls=ls)
 
+def _make_science_a_level_pdf(l, rows, comment, year, term):
+    """Build the SEESA A-Level Sciences report card in the school's reference layout."""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage, KeepTogether
+    from reportlab.lib import colors
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.enums import TA_CENTER, TA_LEFT
+    from reportlab.lib.units import mm
+    from datetime import datetime
+
+    out = io.BytesIO()
+    page_w, page_h = A4
+    left = right = 24
+    usable = page_w - left - right
+    styles = getSampleStyleSheet()
+    school_name = setting('school_name') or 'SEESA HIGH SCHOOL'
+    school_address = setting('school_address') or ''
+    school_motto = setting('school_motto') or ''
+    school_email = setting('school_email') or setting('email') or ''
+    school_phone = setting('school_phone') or setting('phone') or ''
+
+    school_title = ParagraphStyle('ScienceSchoolTitle', parent=styles['Title'], fontName='Helvetica-Bold', fontSize=22, leading=24, alignment=TA_CENTER, spaceAfter=1)
+    header_small = ParagraphStyle('ScienceHeaderSmall', parent=styles['Normal'], fontName='Helvetica-Oblique', fontSize=9, leading=10, alignment=TA_CENTER)
+    report_title = ParagraphStyle('ScienceReportTitle', parent=styles['Heading2'], fontName='Helvetica-Bold', fontSize=14, leading=16, alignment=TA_CENTER, spaceBefore=2, spaceAfter=2)
+    meta = ParagraphStyle('ScienceMeta', parent=styles['Normal'], fontName='Helvetica', fontSize=9.5, leading=12)
+    cell = ParagraphStyle('ScienceCell', parent=styles['Normal'], fontName='Helvetica', fontSize=8.2, leading=9.5, alignment=TA_LEFT)
+    cell_center = ParagraphStyle('ScienceCellCenter', parent=cell, alignment=TA_CENTER)
+    head_cell = ParagraphStyle('ScienceHeadCell', parent=cell_center, fontName='Helvetica-Bold', fontSize=8.2, leading=9.3, textColor=colors.white)
+    remarks_style = ParagraphStyle('ScienceRemarks', parent=styles['Normal'], fontName='Helvetica', fontSize=9, leading=12)
+    grade_style = ParagraphStyle('ScienceGrade', parent=cell, fontSize=8.1, leading=10)
+    grade_head = ParagraphStyle('ScienceGradeHead', parent=grade_style, fontName='Helvetica-Bold')
+
+    # The logo is scaled proportionally; its original aspect ratio is preserved.
+    badge_file = _resolve_badge_path()
+    if badge_file:
+        logo = RLImage(badge_file, width=92, height=78, kind='proportional')
+        logo.hAlign = 'LEFT'
+        title_lines = [Paragraph(school_name, school_title)]
+        if school_address:
+            title_lines.append(Paragraph(school_address.replace('\n', '<br/>'), header_small))
+        contact = ' &nbsp;&nbsp; '.join(x for x in [f'Email: {school_email}' if school_email else '', f'Tel: {school_phone}' if school_phone else ''] if x)
+        if contact:
+            title_lines.append(Paragraph(contact, header_small))
+        if school_motto:
+            title_lines.append(Paragraph(school_motto, header_small))
+        header = Table([[logo, title_lines]], colWidths=[100, usable-100])
+        header.setStyle(TableStyle([
+            ('VALIGN',(0,0),(-1,-1),'MIDDLE'), ('ALIGN',(1,0),(1,0),'CENTER'),
+            ('LEFTPADDING',(0,0),(-1,-1),0), ('RIGHTPADDING',(0,0),(-1,-1),0),
+            ('TOPPADDING',(0,0),(-1,-1),0), ('BOTTOMPADDING',(0,0),(-1,-1),0),
+        ]))
+    else:
+        title_lines = [Paragraph(school_name, school_title)]
+        if school_address: title_lines.append(Paragraph(school_address.replace('\n','<br/>'), header_small))
+        if school_motto: title_lines.append(Paragraph(school_motto, header_small))
+        header = Table([[title_lines]], colWidths=[usable])
+        header.setStyle(TableStyle([('ALIGN',(0,0),(-1,-1),'CENTER'),('LEFTPADDING',(0,0),(-1,-1),0),('RIGHTPADDING',(0,0),(-1,-1),0)]))
+
+    story = [header, Spacer(1, 3),
+             Paragraph("'A' LEVEL END OF TERM ASSESSMENT REPORT CARD", report_title)]
+    story.append(Paragraph(
+        f"<b>Name:</b> {l['first_name']} {l['last_name']}".strip() +
+        f" <b>Term:</b> {term.replace('TERM ', '') if term else ''} &nbsp;&nbsp;&nbsp; <b>Year:</b> {year}", meta))
+    stream_label = 'Sciences'
+    tp = comment.get('total_points')
+    story.append(Spacer(1, 4))
+    story.append(Paragraph(
+        f"<b>Class:</b> {l['class_name']} &nbsp;&nbsp;&nbsp; <b>Category:</b> {stream_label} "
+        f"&nbsp;&nbsp;&nbsp; <b>Total Point:</b> {'N/A' if tp is None else tp} "
+        f"&nbsp;&nbsp;&nbsp; <b>Combination:</b> {l['combination'] or ''}", meta))
+    story.append(Spacer(1, 4))
+
+    headers = [
+        Paragraph('Subject Name', head_cell), Paragraph('CODES', head_cell),
+        Paragraph('MID<br/><font size="7">(Out of 20)</font>', head_cell),
+        Paragraph('END<br/><font size="7">(Out of 80)</font>', head_cell),
+        Paragraph('TOTAL<br/>MARKS<br/><font size="7">(%)</font>', head_cell),
+        Paragraph('GRADE', head_cell),
+        Paragraph("SUBJECT TEACHER'S<br/>REMARKS", head_cell),
+        Paragraph('INITIALS', head_cell),
+    ]
+    table_data = [headers]
+    spans = []
+    for r in rows:
+        details = r.get('details') or [( '', None, None, r.get('total'))]
+        first = len(table_data)
+        for i, d in enumerate(details):
+            mid = d[1]
+            end = d[2]
+            total = d[3]
+            def fmt(v):
+                if v is None: return ''
+                try:
+                    return str(int(round(float(v)))) if abs(float(v)-round(float(v))) < 0.05 else f'{float(v):.1f}'
+                except (TypeError, ValueError): return str(v)
+            table_data.append([
+                Paragraph((r.get('subject') or '') if i == 0 else '', cell),
+                Paragraph(str(d[0] or ''), cell_center),
+                Paragraph(fmt(mid), cell_center), Paragraph(fmt(end), cell_center),
+                Paragraph(fmt(total), cell_center),
+                Paragraph((str(r.get('grade') or '')) if i == 0 else '', cell_center),
+                Paragraph((str(r.get('description') or '')) if i == 0 else '', cell),
+                Paragraph((str(r.get('initials') or '')) if i == 0 else '', cell_center),
+            ])
+        last = len(table_data)-1
+        if last > first:
+            for col in (0,5,6,7):
+                spans.append(('SPAN',(col,first),(col,last)))
+                spans.append(('VALIGN',(col,first),(col,last),'MIDDLE'))
+
+    col_widths = [104, 45, 48, 48, 54, 42, 150, 44]
+    table = Table(table_data, colWidths=col_widths, repeatRows=1, hAlign='LEFT')
+    ts = [
+        ('BACKGROUND',(0,0),(-1,0),colors.black), ('TEXTCOLOR',(0,0),(-1,0),colors.white),
+        ('GRID',(0,0),(-1,-1),0.75,colors.black), ('VALIGN',(0,0),(-1,-1),'MIDDLE'),
+        ('LEFTPADDING',(0,0),(-1,-1),3), ('RIGHTPADDING',(0,0),(-1,-1),3),
+        ('TOPPADDING',(0,0),(-1,-1),3), ('BOTTOMPADDING',(0,0),(-1,-1),3),
+        ('ALIGN',(1,1),(5,-1),'CENTER'), ('ALIGN',(7,1),(7,-1),'CENTER'),
+    ] + spans
+    for idx, r in enumerate(rows):
+        if r.get('grade'):
+            start = 1 + sum(max(1, len(x.get('details') or [None])) for x in rows[:idx])
+            end = start + max(1, len(r.get('details') or [None])) - 1
+            ts.append(('FONTNAME',(5,start),(5,end),'Helvetica-Bold'))
+            ts.append(('FONTSIZE',(5,start),(5,end),10))
+    table.setStyle(TableStyle(ts))
+    story.append(table)
+    story.append(Spacer(1, 5))
+
+    # Two side-by-side remarks areas, matching the reference card's dotted writing lines.
+    teacher_text = comment.get('teacher_comment') or ''
+    head_text = comment.get('head_comment') or ''
+    def dotted_lines(n=4):
+        return '<br/>'.join(['........................................................................................'] * n)
+    left_block = [Paragraph("<b>Class Teacher's Remarks:</b>", remarks_style),
+                  Paragraph(teacher_text or dotted_lines(3), remarks_style),
+                  Spacer(1, 3), Paragraph('Signature: ........................................', remarks_style),
+                  Paragraph('Discipline/Conduct: ' + (comment.get('conduct') or '................................'), remarks_style),
+                  Paragraph('Next term commences on: ' + (setting('next_term_date') or '................................'), remarks_style),
+                  Paragraph('Fees balance: ' + (setting('school_fees_balance') or '........................................'), remarks_style)]
+    right_block = [Paragraph("<b>Head Teacher's Remarks:</b>", remarks_style),
+                   Paragraph(head_text or dotted_lines(4), remarks_style),
+                   Spacer(1, 3), Paragraph('Signature: ........................................', remarks_style),
+                   Spacer(1, 8), Paragraph('Official Stamp', ParagraphStyle('Stamp', parent=remarks_style, alignment=TA_CENTER, fontName='Helvetica-Oblique'))]
+    remarks = Table([[left_block, right_block]], colWidths=[usable*0.54, usable*0.46])
+    remarks.setStyle(TableStyle([('VALIGN',(0,0),(-1,-1),'TOP'),('LEFTPADDING',(0,0),(-1,-1),2),('RIGHTPADDING',(0,0),(-1,-1),5),('TOPPADDING',(0,0),(-1,-1),0),('BOTTOMPADDING',(0,0),(-1,-1),0)]))
+    story.append(remarks)
+    story.append(Spacer(1, 5))
+
+    fee_text = setting('school_fees_mobile_money') or setting('fees_mobile_money') or ''
+    if fee_text:
+        story.append(Paragraph(f"<b>SCHOOL FEES MOBILE MONEY NUMBER:</b> {fee_text}", ParagraphStyle('FeeLine', parent=remarks_style, alignment=TA_CENTER, fontName='Helvetica-Bold')))
+    else:
+        story.append(Paragraph('SCHOOL FEES MOBILE MONEY NUMBER: ........................................................', ParagraphStyle('FeeLine', parent=remarks_style, alignment=TA_CENTER, fontName='Helvetica-Bold')))
+
+    grade_rows = [
+        [Paragraph('<b>Score Range</b>',grade_head), Paragraph('<b>Grade</b>',grade_head), Paragraph('<b>Achievement Level</b>',grade_head), Paragraph('<b>Descriptor</b>',grade_head)],
+        ['80-100','A',Paragraph('<b>Exceptional achievement</b>',grade_style),'Demonstrates an exceptional level of competence by applying innovatively and skills in real life situations creatively'],
+        ['70-79','B',Paragraph('<b>Outstanding performance</b>',grade_style),'Demonstrates a high level of competency by applying the acquired knowledge and skills in real life situations.'],
+        ['60-69','C',Paragraph('<b>Satisfactory performance</b>',grade_style),'Demonstrates an adequate level of competency by applying the acquired knowledge and skills in real life situations.'],
+        ['50-59','D',Paragraph('<b>Basic understanding</b>',grade_style),'Demonstrates a minimum level of competency by applying the acquired knowledge and skills in real life situations.'],
+        ['0-49','E',Paragraph('<b>Elementary understanding</b>',grade_style),'Demonstrates below the basic level of competency by applying the acquired knowledge and skills in real life situations.'],
+    ]
+    grade_data=[]
+    for ri,row in enumerate(grade_rows):
+        grade_data.append([x if isinstance(x,Paragraph) else Paragraph(str(x), grade_head if ri==0 else grade_style) for x in row])
+    gt=Table(grade_data,colWidths=[usable*0.17,usable*0.07,usable*0.17,usable*0.59],hAlign='LEFT')
+    gt.setStyle(TableStyle([
+        ('BACKGROUND',(0,0),(-1,0),colors.whitesmoke),('GRID',(0,0),(-1,-1),0.5,colors.grey),
+        ('VALIGN',(0,0),(-1,-1),'TOP'),('ALIGN',(1,1),(1,-1),'CENTER'),
+        ('LEFTPADDING',(0,0),(-1,-1),4),('RIGHTPADDING',(0,0),(-1,-1),4),
+        ('TOPPADDING',(0,0),(-1,-1),3),('BOTTOMPADDING',(0,0),(-1,-1),3),
+    ]))
+    story.append(gt)
+    story.append(Spacer(1, 5))
+    stamp = datetime.now().strftime('%A, %B %d, %Y   at: %I:%M:%S %p')
+    story.append(Paragraph(f"<b>Printed on:</b> {stamp} &nbsp;&nbsp;&nbsp; <b>This report is valid with an official stamp</b>",
+                           ParagraphStyle('ScienceFooter', parent=remarks_style, fontName='Helvetica-BoldOblique', alignment=TA_CENTER, fontSize=8.5)))
+
+    doc = SimpleDocTemplate(out, pagesize=A4, rightMargin=right, leftMargin=left, topMargin=18, bottomMargin=18,
+                            title=f"{l['first_name']} {l['last_name']} - A-Level Sciences Report Card")
+    doc.build(story)
+    out.seek(0)
+    return out
+
 def make_pdf(lid, year, term, assessment):
     from reportlab.lib.pagesizes import A4
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage
@@ -704,6 +889,8 @@ def make_pdf(lid, year, term, assessment):
     data = report_data(lid, year, term, assessment)
     if not data: return None
     l, rows, comment = data
+    if l['level'] == 'A-Level' and (l['stream'] or '').strip().casefold() in ('science', 'sciences'):
+        return _make_science_a_level_pdf(l, rows, comment, year, term)
     out = io.BytesIO()
     styles = getSampleStyleSheet()
     badge_file = _resolve_badge_path()
@@ -900,14 +1087,15 @@ def delete_teacher(tid):
 @login_required
 def settings():
     if request.method == 'POST':
-        for k in ('school_name', 'school_address', 'school_motto', 'head_teacher'):
+        for k in ('school_name', 'school_address', 'school_motto', 'head_teacher', 'school_email', 'school_phone', 'school_fees_mobile_money', 'next_term_date', 'school_fees_balance'):
             set_setting(k, request.form.get(k, ''))
         flash('School details saved.')
         return redirect(url_for('settings'))
     current_user, _ = get_admin_credentials()
     body = '''<h1>School settings and data tools</h1><section class="panel"><form method="post"><div class="grid">{% for k,label in fields %}<div><label>{{label}}</label><input name="{{k}}" value="{{values[k]}}"></div>{% endfor %}</div><div class="actions"><button>Save school details</button></div></form></section><section class="panel"><h3>Admin login credentials</h3><p class="muted small">Update your sign-in username, password, or both. Leave new password blank if you only want to change the username.</p><form method="post" action="{{url_for('update_credentials')}}"><div class="grid"><div><label>Current password *</label><input type="password" name="current_password" required></div><div><label>Username</label><input name="new_username" value="{{current_user}}" required></div><div><label>New password (optional)</label><input type="password" name="new_password" minlength="6" placeholder="Leave blank to keep current"></div><div><label>Confirm new password</label><input type="password" name="confirm_password" minlength="6"></div></div><div class="actions"><button>Update username / password</button></div></form></section><section class="panel"><h3>Import custom grading rules (CSV)</h3><p class="muted small">Required columns: level,min_mark,grade. Optional: subject,combination,description,points,priority.</p><form method="post" action="{{url_for('import_grades')}}" enctype="multipart/form-data"><input type="file" name="file" accept=".csv" required><button>Import grading rules</button></form></section><section class="panel"><h3>Database backup</h3><p>Download a copy of the live SQLite database.</p><a class="btn" href="{{url_for('backup')}}">Download database backup</a></section>'''
-    keys = ['school_name', 'school_address', 'school_motto', 'head_teacher']
-    return page('Settings', body, fields=list(zip(keys, ['School name', 'School address', 'School motto', 'Head teacher'])), values={k: setting(k) for k in keys}, current_user=current_user)
+    keys = ['school_name', 'school_address', 'school_motto', 'head_teacher', 'school_email', 'school_phone', 'school_fees_mobile_money', 'next_term_date', 'school_fees_balance']
+    labels = ['School name', 'School address', 'School motto', 'Head teacher', 'School email', 'School telephone', 'School fees mobile money number', 'Next term commencement date', 'Fees balance display']
+    return page('Settings', body, fields=list(zip(keys, labels)), values={k: setting(k) for k in keys}, current_user=current_user)
 
 @app.route('/settings/credentials', methods=['POST'])
 @login_required
