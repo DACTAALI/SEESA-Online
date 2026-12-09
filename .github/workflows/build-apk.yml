@@ -1,48 +1,64 @@
 name: Build SEESA APK
-
 on:
   workflow_dispatch:
   push:
     paths:
       - 'app/**'
       - '*.gradle'
+      - 'seesa budge.jpg'
       - '.github/workflows/build-apk.yml'
-
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout source code
-        uses: actions/checkout@v4
-
-      - name: Setup Java
-        uses: actions/setup-java@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
+      - uses: android-actions/setup-android@v4
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-
+      - name: Add existing school logo
+        run: |
+          python3 -m pip install Pillow
+          python3 - <<'PY'
+          from pathlib import Path
+          from PIL import Image, ImageOps
+          import xml.etree.ElementTree as ET
+          root = Path('app/src/main')
+          logo = ImageOps.exif_transpose(Image.open('seesa budge.jpg')).convert('RGB')
+          for density, size in [('mdpi',48),('hdpi',72),('xhdpi',96),('xxhdpi',144),('xxxhdpi',192)]:
+              dest = root / 'res' / ('mipmap-' + density)
+              dest.mkdir(parents=True, exist_ok=True)
+              icon = ImageOps.pad(logo, (size,size), color='white')
+              icon.save(dest / 'seesa_launcher.png')
+          ns = 'http://schemas.android.com/apk/res/android'
+          ET.register_namespace('android', ns)
+          manifest = root / 'AndroidManifest.xml'
+          tree = ET.parse(manifest)
+          app = tree.getroot().find('application')
+          app.set('{'+ns+'}icon', '@mipmap/seesa_launcher')
+          app.set('{'+ns+'}roundIcon', '@mipmap/seesa_launcher')
+          tree.write(manifest, encoding='utf-8', xml_declaration=True)
+          java = root / 'java/com/seesa/reports/MainActivity.java'
+          source = java.read_text()
+          marker = 'TextView title=new TextView(this);'
+          if marker not in source:
+              raise RuntimeError('Cannot locate existing SEESA header')
+          source = source.replace(marker, 'ImageView badge=new ImageView(this);badge.setImageResource(R.mipmap.seesa_launcher);badge.setScaleType(ImageView.ScaleType.FIT_CENTER);int badgeSize=(int)(40*getResources().getDisplayMetrics().density);bar.addView(badge,new LinearLayout.LayoutParams(badgeSize,badgeSize));'+marker, 1)
+          java.write_text(source)
+          PY
       - name: Build APK
         run: gradle :app:assembleDebug --no-daemon
-
       - name: Rename APK
         run: cp app/build/outputs/apk/debug/app-debug.apk SEESA.apk
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: SEESA-APK
           path: SEESA.apk
