@@ -1,5 +1,7 @@
-Flask>=3.0,<4
-gunicorn>=22,<24
-reportlab>=4.0,<5
-openpyxl>=3.1,<4
-xlrd>=2.0,<3
+Flask
+gunicorn
+openpyxl
+xlrd
+reportlab
+Pillow
+pypdfium2
