@@ -1,0 +1,6 @@
+plugins { id 'com.android.application' }
+android {
+ namespace 'com.seesa.reports'
+ compileSdk 35
+ defaultConfig { applicationId 'com.seesa.reports'; minSdk 23; targetSdk 34; versionCode 1; versionName '1.0' }
+}
