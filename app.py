@@ -352,6 +352,7 @@ LAYOUT = '''<!doctype html>
 ('learners','Learners','M16 7a4 4 0 1 1 -8 0 4 4 0 0 1 8 0z M4 21v-3a8 8 0 0 1 16 0v3z','learners edit_learner learner_subjects'),
 ('academic_setup','Academic Setup','M4 4h16v16H4z M8 9h8 M8 14h8','academic_setup'),
 ('subjects','Subjects','M4 3h16v18H4z M8 7h8 M8 11h8 M8 15h6','subjects'),
+('import_marks_excel','Import Marks','M12 16V3 M7 8l5-5 5 5 M4 16v5h16v-5','import_marks_excel'),
 ('marks','Marks Entry','M4 17l-1 5 5-1 12-12-4-4z M14 7l4 4','marks'),
 ('reports','Report Cards','M5 3h10l4 4v14H5z M15 3v5h4 M8 12h8 M8 16h8','reports report_preview'),
 ('teachers','Teacher Initials','M3 5h18v14H3z M7 9h10 M7 13h6 M9 19v2 M15 19v2','teachers'),
@@ -638,6 +639,108 @@ def toggle_subject(sid):
         c.execute('UPDATE subjects SET active=1-active WHERE id=?', (sid,))
     flash('Subject status changed.')
     return redirect(url_for('subjects'))
+
+@app.route('/marks/import', methods=['GET', 'POST'])
+@login_required
+def import_marks_excel():
+    from math import isfinite
+    classes = academic_options('class')
+    assessments = academic_options('set')
+    years = list(range(2026, 2051))
+    terms = ['TERM 1', 'TERM 2', 'TERM 3']
+    level = request.values.get('level', 'O-Level')
+    cls = request.values.get('class_name', classes[0] if classes else '')
+    year = request.values.get('year', str(date.today().year))
+    term = request.values.get('term', 'TERM 1')
+    assess = request.values.get('assessment', 'END OF TERM')
+    errors = []
+    if request.method == 'POST':
+        try:
+            if level not in ('O-Level', 'A-Level') or cls not in classes or int(year) not in years or term not in terms or assess not in assessments:
+                raise ValueError('Choose valid examination details.')
+            uploaded = request.files.get('file')
+            if not uploaded or not uploaded.filename.lower().endswith('.xlsx'):
+                raise ValueError('Choose an Excel .xlsx file.')
+            import openpyxl
+            book = openpyxl.load_workbook(uploaded, read_only=True, data_only=False)
+            try:
+                ws = book['Marks'] if 'Marks' in book.sheetnames else book.active
+                rows = ws.iter_rows(values_only=True)
+                headers = [str(v or '').strip().upper() for v in next(rows, ())]
+                required = ['LEARNER ID', 'SUBJECT', 'PAPER 1', 'PAPER 2', 'PAPER 3']
+                if any(headers.count(h) != 1 for h in required):
+                    raise ValueError('Use the template headings exactly as provided.')
+                pos = {h: headers.index(h) for h in required}
+                def value(row, h):
+                    i = pos[h]
+                    return row[i] if i < len(row) else None
+                with db() as c:
+                    learners = {r['id'] for r in c.execute('SELECT id FROM learners WHERE active=1 AND level=? AND class_name=? AND year=?', (level, cls, int(year)))}
+                    subjects = {r['name'].strip().casefold(): r for r in c.execute('SELECT id,name,paper_count FROM subjects WHERE active=1 AND level=?', (level,))}
+                    pending = {}
+                    for n, row in enumerate(rows, 2):
+                        if not any(v is not None and str(v).strip() for v in row): continue
+                        try:
+                            raw = value(row, 'LEARNER ID')
+                            lid = int(str(raw).strip()) if not isinstance(raw, float) else int(raw) if raw.is_integer() else -1
+                            if lid not in learners: raise ValueError('Learner ID is not registered in the selected class, level and year.')
+                            s = subjects.get(str(value(row, 'SUBJECT') or '').strip().casefold())
+                            if not s: raise ValueError('Subject not found for selected level.')
+                            vals = []
+                            for i in range(1, 4):
+                                v = value(row, 'PAPER ' + str(i))
+                                if v is None or str(v).strip() == '': vals.append(None); continue
+                                if i > int(s['paper_count'] or 1): raise ValueError('Mark supplied for a paper not configured for this subject.')
+                                if isinstance(v, bool): raise ValueError('Marks must be numbers.')
+                                mark = float(v)
+                                if not isfinite(mark) or not 0 <= mark <= 100: raise ValueError('Marks must be between 0 and 100.')
+                                vals.append(mark)
+                            if all(v is None for v in vals): continue
+                            key = (lid, s['id'])
+                            if key in pending: raise ValueError('Duplicate learner and subject row.')
+                            pending[key] = vals
+                        except (ValueError, TypeError, OverflowError) as e:
+                            errors.append(f'Row {n}: {e}')
+                            if len(errors) >= 50: break
+                    if errors: raise ValueError('Import cancelled. Correct the errors below; no marks were changed.')
+                    if not pending: raise ValueError('No marks were supplied.')
+                    c.execute('INSERT OR IGNORE INTO assessments(level,class_name,year,term,assessment) VALUES(?,?,?,?,?)', (level,cls,int(year),term,assess))
+                    aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?',(level,cls,int(year),term,assess)).fetchone()[0]
+                    c.executemany('INSERT INTO marks(learner_id,subject_id,assessment_id,paper1,paper2,paper3) VALUES(?,?,?,?,?,?) ON CONFLICT(learner_id,subject_id,assessment_id) DO UPDATE SET paper1=COALESCE(excluded.paper1,marks.paper1),paper2=COALESCE(excluded.paper2,marks.paper2),paper3=COALESCE(excluded.paper3,marks.paper3)', [(lid,sid,aid,*vals) for (lid,sid),vals in pending.items()])
+                flash(f'Import successful: {len(pending)} learner-subject records saved.')
+                return redirect(url_for('import_marks_excel', level=level,class_name=cls,year=year,term=term,assessment=assess))
+            finally:
+                book.close()
+        except Exception as e:
+            flash('Import failed: ' + str(e))
+    body = '''<h1>Import marks</h1><section class="panel"><p>Select the examination details, download the class template, enter raw marks out of 100 and upload it. Blank marks do not overwrite saved marks. Existing nonblank marks will be updated.</p><form method="post" enctype="multipart/form-data"><div class="grid">
+    {% for key,label,options,current in fields %}<div><label>{{label}}</label><select name="{{key}}">{% for x in options %}<option {{'selected' if x|string==current|string}}>{{x}}</option>{% endfor %}</select></div>{% endfor %}</div>
+    <div class="actions"><button type="submit" formaction="{{url_for('marks_import_template')}}" formmethod="get" formnovalidate>Download Excel template</button></div><label>Excel marks file (.xlsx)</label><input type="file" name="file" accept=".xlsx" required><button onclick="return confirm('Import marks and update existing nonblank scores?')">Import marks</button></form>{% if errors %}<h3>Import errors</h3>{% for e in errors %}<p>{{e}}</p>{% endfor %}{% endif %}</section>'''
+    return page('Import marks', body, errors=errors, fields=[('level','Level',['O-Level','A-Level'],level),('class_name','Class',classes,cls),('year','Year',years,year),('term','Term',terms,term),('assessment','Exam set',assessments,assess)])
+
+@app.route('/marks/import/template')
+@login_required
+def marks_import_template():
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
+    level = request.args.get('level','O-Level')
+    cls = request.args.get('class_name','')
+    year = request.args.get('year',type=int)
+    if level not in ('O-Level','A-Level') or cls not in academic_options('class') or year not in range(2026,2051): abort(400)
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'Marks'
+    ws.append(['LEARNER ID','LEARNER NAME','SUBJECT','PAPER 1','PAPER 2','PAPER 3'])
+    with db() as c:
+        learners = c.execute('SELECT id,first_name,last_name FROM learners WHERE active=1 AND level=? AND class_name=? AND year=? ORDER BY first_name,last_name',(level,cls,year)).fetchall()
+        subjects = c.execute('SELECT name FROM subjects WHERE active=1 AND level=? ORDER BY name',(level,)).fetchall()
+        for l in learners:
+            for s in subjects:
+                ws.append([l['id'],(l['first_name']+' '+(l['last_name'] or '')).strip(),s['name'],None,None,None])
+    for cell in ws[1]: cell.font=Font(bold=True,color='FFFFFF'); cell.fill=PatternFill('solid',fgColor='112E50')
+    for col,w in zip('ABCDEF',[16,34,32,14,14,14]): ws.column_dimensions[col].width=w
+    ws.freeze_panes='D2'; ws.auto_filter.ref=ws.dimensions
+    out=io.BytesIO(); wb.save(out); out.seek(0)
+    return send_file(out,as_attachment=True,download_name='SEESA_Marks_Template.xlsx',mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
 
 @app.route('/marks', methods=['GET', 'POST'])
 @login_required
