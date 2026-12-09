@@ -785,189 +785,236 @@ def reports():
     return page('Report Cards', body, level=level, cls=cls, year=year, years=list(range(2026, 2051)), term=term, assess=assess, ls=ls)
 
 def _make_science_a_level_pdf(l, rows, comment, year, term):
-    """Build the SEESA A-Level Sciences report card in the school's reference layout."""
+    """Single-page Sciences report, following the reference card proportions."""
+    from reportlab.pdfgen import canvas
     from reportlab.lib.pagesizes import A4
-    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage, KeepTogether
-    from reportlab.lib import colors
-    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-    from reportlab.lib.enums import TA_CENTER, TA_LEFT
-    from reportlab.lib.units import mm
-    from datetime import datetime
-
+    from reportlab.lib.utils import ImageReader
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Paragraph
+    from reportlab.lib.enums import TA_LEFT, TA_CENTER
+    from xml.sax.saxutils import escape
+    from zoneinfo import ZoneInfo
     out = io.BytesIO()
-    page_w, page_h = A4
-    left = right = 24
-    usable = page_w - left - right
-    styles = getSampleStyleSheet()
-    school_name = setting('school_name') or 'SEESA HIGH SCHOOL'
-    school_address = setting('school_address') or ''
-    school_motto = setting('school_motto') or ''
-    school_email = setting('school_email') or setting('email') or ''
-    school_phone = setting('school_phone') or setting('phone') or ''
+    c = canvas.Canvas(out, pagesize=A4, pageCompression=1)
+    c.setTitle('SEESA A-Level Sciences Report Card')
+    W,H=A4
+    c.scale(W/1024,H/1450)
+    def line(x,y,x2,y2,width=1.5):
+        c.setLineWidth(width); c.line(x,1450-y,x2,1450-y2)
+    def txt(s,x,y,size=19,font='Helvetica',align='left',maxw=None):
+        s=str(s if s is not None else '')
+        if maxw:
+            while size>6 and c.stringWidth(s,font,size)>maxw: size-=.5
+        c.setFont(font,size)
+        (c.drawCentredString if align=='center' else c.drawRightString if align=='right' else c.drawString)(x,1450-y,s)
+    def para(s,x,y,w,h,size=17,font='Helvetica',center=False,color='black'):
+        from reportlab.lib.colors import toColor
+        s=escape(str(s or '')).replace('\n','<br/>')
+        while True:
+            p=Paragraph(s,ParagraphStyle('arts',fontName=font,fontSize=size,leading=size*1.13,alignment=TA_CENTER if center else TA_LEFT,textColor=toColor(color)))
+            _,ph=p.wrap(w,h)
+            if ph<=h or size<=7: break
+            size-=.5
+        p.drawOn(c,x,1450-y-(h+ph)/2)
+    def rect(x,y,w,h,fill=False,width=1.5):
+        c.setLineWidth(width); c.rect(x,1450-y-h,w,h,stroke=1,fill=int(fill))
+    badge=_resolve_badge_path()
+    if badge:
+        c.drawImage(ImageReader(badge),85,1450-177,width=124,height=150,preserveAspectRatio=True,anchor='c',mask='auto')
+    txt(setting('school_name') or 'SEESA HIGH SCHOOL',554,65,57,'Times-Bold','center',740)
+    address=setting('school_address') or 'P.O Box 124 Kampala,\nMityana, Kassanda-Kyakatebe'
+    addr=address.splitlines()
+    if len(addr)==1: addr=[address]
+    contacts=addr+[('Email: '+(setting('school_email') or setting('email'))) if (setting('school_email') or setting('email')) else '',('Tel: '+(setting('school_phone') or setting('phone'))) if (setting('school_phone') or setting('phone')) else '']
+    para('\n'.join(x for x in contacts if x),220,79,660,100,20,'Times-Italic',True)
+    txt("'A' LEVEL END OF TERM ASSESSMENT REPORT CARD",510,200,25,'Times-Bold','center',840)
+    line(85,206,928,206,3)
+    txt('Name: '+str(l['first_name'])+' '+str(l['last_name'] or ''),85,229,21,'Helvetica-Bold',maxw=530)
+    txt('Term: '+str(term or '').upper().replace('TERM','').strip(),623,229,22,'Times-Bold',maxw=110)
+    txt('Year: '+str(year),750,229,22,'Times-Bold',maxw=180)
+    txt('Class: '+str(l['class_name']),85,271,22,'Times-Bold',maxw=140)
+    txt('Category: Sciences',229,271,22,'Times-Bold',maxw=215)
+    tp=comment.get('total_points')
+    txt('Total Point: '+('' if tp is None else str(tp)),467,271,22,'Times-Bold',maxw=205)
+    txt('Combination: '+str(l['combination'] or ''),679,271,22,'Times-Bold',maxw=255)
+    # Keep the complete printed Sciences subject list, even for unregistered subjects.
+    template=[('General Paper','S101',1),('Subsidiary ICT','S850',2),('Sub Mathematics','S475/1',1),('Mathematics','P425',2),('Physics','P510',2),('Chemistry','P525',2),('Biology','P530',2),('Geography','P250',2),('Fine Art','P610',2),('Entrepreneurship','P230',2),('Economics','P220',2),('Agriculture','P515',2)]
+    by={r['subject'].casefold():r for r in rows}
+    groups=[]
+    for name,code,n in template:
+        r=by.get(name.casefold(),{})
+        details=list(r.get('details') or [])
+        for i in range(len(details),n): details.append(('',None,None,None))
+        details=[((code if n==1 else f'{code}/{i+1}') if i<n else d[0],*d[1:]) for i,d in enumerate(details)]
+        groups.append((name,r,details))
+    xs=[85,242,310,390,470,543,615,847,937]
+    top=279; head=65; bottom=807
+    c.setFillColorRGB(0,0,0); rect(xs[0],top,xs[-1]-xs[0],head,True)
+    headers=['Subject Name','CODES','MID\n(Out of 20)','END\n(Out of 80)','TOTAL\nMARKS\n(%)','GRADE',"SUBJECT TEACHER’S\nREMARKS",'INITIALS']
+    for i,s in enumerate(headers):
+        para(s,xs[i]+4,top+3,xs[i+1]-xs[i]-8,head-6,17,'Times-Bold',True,'white')
+        if i: c.setStrokeColorRGB(1,1,1); line(xs[i],top,xs[i],top+head,1); c.setStrokeColorRGB(0,0,0)
+    c.setFillColorRGB(0,0,0)
+    rh=(bottom-top-head)/sum(len(d) for _,_,d in groups)
+    y=top+head
+    def fmt(v):
+        if v is None:return ''
+        v=float(v)
+        return f'{int(round(v)):02d}' if abs(v-round(v))<.05 else f'{v:.1f}'
+    for name,r,details in groups:
+        gh=rh*len(details)
+        for i,s in [(0,name),(5,r.get('grade')),(6,r.get('description')),(7,r.get('initials'))]:
+            para(s,xs[i]+5,y,xs[i+1]-xs[i]-10,gh,19 if i in (0,5) else 17,'Times-Bold' if i==5 else 'Helvetica',i!=0)
+        for j,d in enumerate(details):
+            yy=y+j*rh
+            for i,s in enumerate([d[0],fmt(d[1]),fmt(d[2]),fmt(d[3])],1):
+                para(s,xs[i]+2,yy,xs[i+1]-xs[i]-4,rh,17,'Helvetica',True)
+            if j:line(xs[1],yy,xs[5],yy,1.4)
+        y+=gh;line(xs[0],y,xs[-1],y)
+    for x in xs:line(x,top+head,x,bottom)
+    txt("Class Teacher's Remarks:",85,830,21,'Times-Bold');txt("Head Teacher's Remarks:",574,830,21,'Times-Bold')
+    for x,w,n in [(86,433,3),(575,343,5)]:
+        c.setDash(1,4)
+        for j in range(n):line(x,865+j*22,x+w,865+j*22,.7)
+        c.setDash()
+    para(comment.get('teacher_comment'),88,835,430,63,17)
+    para(comment.get('head_comment'),577,835,342,105,17)
+    txt('Signature:..............................................',85,932,18,'Times-Roman')
+    txt('Discipline/Conduct: '+str(comment.get('conduct') or ''),85,963,18,'Times-Roman',maxw=430)
+    txt('Next term commences on: '+(setting('next_term_date') or '........................'),85,1004,18,'Times-Roman',maxw=455)
+    txt('Fees balance: '+(setting('school_fees_balance') or '................................'),85,1045,18,'Times-Roman',maxw=450)
+    txt('Signature',574,974,18,'Times-Roman');txt('........................................',574,1015,18,'Times-Roman');txt('Official Stamp',710,1044,20,'Times-Italic','center')
+    fee=setting('school_fees_mobile_money') or setting('fees_mobile_money') or '................................'
+    txt('SCHOOL FEES MOBILE MONEY NUMBER-'+fee,512,1070,20,'Times-Bold','center',850)
+    gx=[92,241,303,452,936]; gy=[1080,1114,1161,1207,1254,1301,1356]
+    levels=['Exceptional achievement','Outstanding performance','Satisfactory performance','Basic understanding','Elementary understanding']
+    descriptors=['Demonstrates an exceptional level of competence by applying knowledge and skills in real life situations creatively.','Demonstrates a high level of competency by applying the acquired knowledge and skills in real life situations.','Demonstrates an adequate level of competency by applying the acquired knowledge and skills in real life situations.','Demonstrates a minimum level of competency by applying the acquired knowledge and skills in real life situations.','Demonstrates below the basic level of competency by applying the acquired knowledge and skills in real life situations.']
+    gr=[['Score Range','Grade','Achievement Level','Descriptor']]+[[a,b,d,e] for a,b,d,e in zip(['80-100','70-79','60-69','50-59','0-49'],'ABCDE',levels,descriptors)]
+    for x in gx:line(x,gy[0],x,gy[-1],.7)
+    for yy in gy:line(gx[0],yy,gx[-1],yy,.7)
+    for j,row in enumerate(gr):
+        for i,s in enumerate(row):para(s,gx[i]+7,gy[j],gx[i+1]-gx[i]-14,gy[j+1]-gy[j],16,'Times-Bold' if j==0 or i in (1,2) else 'Times-Roman',i==1)
+    now=datetime.now(ZoneInfo('Africa/Kampala'))
+    txt('Printed on: '+now.strftime('%A, %B %d, %Y'),75,1422,17,'Helvetica-BoldOblique',maxw=330)
+    txt('at: '+now.strftime('%I:%M:%S %p'),416,1422,17,'Helvetica-BoldOblique',maxw=145)
+    txt('This report is valid with an official stamp',927,1422,18,'Helvetica-BoldOblique','right',360)
+    c.showPage();c.save();out.seek(0);return out
 
-    school_title = ParagraphStyle('ScienceSchoolTitle', parent=styles['Title'], fontName='Helvetica-Bold', fontSize=22, leading=24, alignment=TA_CENTER, spaceAfter=1)
-    header_small = ParagraphStyle('ScienceHeaderSmall', parent=styles['Normal'], fontName='Helvetica-Oblique', fontSize=9, leading=10, alignment=TA_CENTER)
-    report_title = ParagraphStyle('ScienceReportTitle', parent=styles['Heading2'], fontName='Helvetica-Bold', fontSize=14, leading=16, alignment=TA_CENTER, spaceBefore=2, spaceAfter=2)
-    meta = ParagraphStyle('ScienceMeta', parent=styles['Normal'], fontName='Helvetica', fontSize=9.5, leading=12)
-    cell = ParagraphStyle('ScienceCell', parent=styles['Normal'], fontName='Helvetica', fontSize=8.2, leading=9.5, alignment=TA_LEFT)
-    cell_center = ParagraphStyle('ScienceCellCenter', parent=cell, alignment=TA_CENTER)
-    head_cell = ParagraphStyle('ScienceHeadCell', parent=cell_center, fontName='Helvetica-Bold', fontSize=8.2, leading=9.3, textColor=colors.white)
-    remarks_style = ParagraphStyle('ScienceRemarks', parent=styles['Normal'], fontName='Helvetica', fontSize=9, leading=12)
-    grade_style = ParagraphStyle('ScienceGrade', parent=cell, fontSize=8.1, leading=10)
-    grade_head = ParagraphStyle('ScienceGradeHead', parent=grade_style, fontName='Helvetica-Bold')
-
-    # The logo is scaled proportionally; its original aspect ratio is preserved.
-    badge_file = _resolve_badge_path()
-    if badge_file:
-        logo = RLImage(badge_file, width=92, height=78, kind='proportional')
-        logo.hAlign = 'LEFT'
-        title_lines = [Paragraph(school_name, school_title)]
-        if school_address:
-            title_lines.append(Paragraph(school_address.replace('\n', '<br/>'), header_small))
-        contact = ' &nbsp;&nbsp; '.join(x for x in [f'Email: {school_email}' if school_email else '', f'Tel: {school_phone}' if school_phone else ''] if x)
-        if contact:
-            title_lines.append(Paragraph(contact, header_small))
-        if school_motto:
-            title_lines.append(Paragraph(school_motto, header_small))
-        header = Table([[logo, title_lines]], colWidths=[100, usable-100])
-        header.setStyle(TableStyle([
-            ('VALIGN',(0,0),(-1,-1),'MIDDLE'), ('ALIGN',(1,0),(1,0),'CENTER'),
-            ('LEFTPADDING',(0,0),(-1,-1),0), ('RIGHTPADDING',(0,0),(-1,-1),0),
-            ('TOPPADDING',(0,0),(-1,-1),0), ('BOTTOMPADDING',(0,0),(-1,-1),0),
-        ]))
-    else:
-        title_lines = [Paragraph(school_name, school_title)]
-        if school_address: title_lines.append(Paragraph(school_address.replace('\n','<br/>'), header_small))
-        if school_motto: title_lines.append(Paragraph(school_motto, header_small))
-        header = Table([[title_lines]], colWidths=[usable])
-        header.setStyle(TableStyle([('ALIGN',(0,0),(-1,-1),'CENTER'),('LEFTPADDING',(0,0),(-1,-1),0),('RIGHTPADDING',(0,0),(-1,-1),0)]))
-
-    story = [header, Spacer(1, 3),
-             Paragraph("'A' LEVEL END OF TERM ASSESSMENT REPORT CARD", report_title)]
-    story.append(Paragraph(
-        f"<b>Name:</b> {l['first_name']} {l['last_name']}".strip() +
-        f" <b>Term:</b> {term.replace('TERM ', '') if term else ''} &nbsp;&nbsp;&nbsp; <b>Year:</b> {year}", meta))
-    stream_label = 'Sciences'
-    tp = comment.get('total_points')
-    story.append(Spacer(1, 4))
-    story.append(Paragraph(
-        f"<b>Class:</b> {l['class_name']} &nbsp;&nbsp;&nbsp; <b>Category:</b> {stream_label} "
-        f"&nbsp;&nbsp;&nbsp; <b>Total Point:</b> {'N/A' if tp is None else tp} "
-        f"&nbsp;&nbsp;&nbsp; <b>Combination:</b> {l['combination'] or ''}", meta))
-    story.append(Spacer(1, 4))
-
-    headers = [
-        Paragraph('Subject Name', head_cell), Paragraph('CODES', head_cell),
-        Paragraph('MID<br/><font size="7">(Out of 20)</font>', head_cell),
-        Paragraph('END<br/><font size="7">(Out of 80)</font>', head_cell),
-        Paragraph('TOTAL<br/>MARKS<br/><font size="7">(%)</font>', head_cell),
-        Paragraph('GRADE', head_cell),
-        Paragraph("SUBJECT TEACHER'S<br/>REMARKS", head_cell),
-        Paragraph('INITIALS', head_cell),
-    ]
-    table_data = [headers]
-    spans = []
-    for r in rows:
-        details = r.get('details') or [( '', None, None, r.get('total'))]
-        first = len(table_data)
-        for i, d in enumerate(details):
-            mid = d[1]
-            end = d[2]
-            total = d[3]
-            def fmt(v):
-                if v is None: return ''
-                try:
-                    return str(int(round(float(v)))) if abs(float(v)-round(float(v))) < 0.05 else f'{float(v):.1f}'
-                except (TypeError, ValueError): return str(v)
-            table_data.append([
-                Paragraph((r.get('subject') or '') if i == 0 else '', cell),
-                Paragraph(str(d[0] or ''), cell_center),
-                Paragraph(fmt(mid), cell_center), Paragraph(fmt(end), cell_center),
-                Paragraph(fmt(total), cell_center),
-                Paragraph((str(r.get('grade') or '')) if i == 0 else '', cell_center),
-                Paragraph((str(r.get('description') or '')) if i == 0 else '', cell),
-                Paragraph((str(r.get('initials') or '')) if i == 0 else '', cell_center),
-            ])
-        last = len(table_data)-1
-        if last > first:
-            for col in (0,5,6,7):
-                spans.append(('SPAN',(col,first),(col,last)))
-                spans.append(('VALIGN',(col,first),(col,last),'MIDDLE'))
-
-    col_widths = [104, 45, 48, 48, 54, 42, 150, 44]
-    table = Table(table_data, colWidths=col_widths, repeatRows=1, hAlign='LEFT')
-    ts = [
-        ('BACKGROUND',(0,0),(-1,0),colors.black), ('TEXTCOLOR',(0,0),(-1,0),colors.white),
-        ('GRID',(0,0),(-1,-1),0.75,colors.black), ('VALIGN',(0,0),(-1,-1),'MIDDLE'),
-        ('LEFTPADDING',(0,0),(-1,-1),3), ('RIGHTPADDING',(0,0),(-1,-1),3),
-        ('TOPPADDING',(0,0),(-1,-1),3), ('BOTTOMPADDING',(0,0),(-1,-1),3),
-        ('ALIGN',(1,1),(5,-1),'CENTER'), ('ALIGN',(7,1),(7,-1),'CENTER'),
-    ] + spans
-    for idx, r in enumerate(rows):
-        if r.get('grade'):
-            start = 1 + sum(max(1, len(x.get('details') or [None])) for x in rows[:idx])
-            end = start + max(1, len(r.get('details') or [None])) - 1
-            ts.append(('FONTNAME',(5,start),(5,end),'Helvetica-Bold'))
-            ts.append(('FONTSIZE',(5,start),(5,end),10))
-    table.setStyle(TableStyle(ts))
-    story.append(table)
-    story.append(Spacer(1, 5))
-
-    # Two side-by-side remarks areas, matching the reference card's dotted writing lines.
-    teacher_text = comment.get('teacher_comment') or ''
-    head_text = comment.get('head_comment') or ''
-    def dotted_lines(n=4):
-        return '<br/>'.join(['........................................................................................'] * n)
-    left_block = [Paragraph("<b>Class Teacher's Remarks:</b>", remarks_style),
-                  Paragraph(teacher_text or dotted_lines(3), remarks_style),
-                  Spacer(1, 3), Paragraph('Signature: ........................................', remarks_style),
-                  Paragraph('Discipline/Conduct: ' + (comment.get('conduct') or '................................'), remarks_style),
-                  Paragraph('Next term commences on: ' + (setting('next_term_date') or '................................'), remarks_style),
-                  Paragraph('Fees balance: ' + (setting('school_fees_balance') or '........................................'), remarks_style)]
-    right_block = [Paragraph("<b>Head Teacher's Remarks:</b>", remarks_style),
-                   Paragraph(head_text or dotted_lines(4), remarks_style),
-                   Spacer(1, 3), Paragraph('Signature: ........................................', remarks_style),
-                   Spacer(1, 8), Paragraph('Official Stamp', ParagraphStyle('Stamp', parent=remarks_style, alignment=TA_CENTER, fontName='Helvetica-Oblique'))]
-    remarks = Table([[left_block, right_block]], colWidths=[usable*0.54, usable*0.46])
-    remarks.setStyle(TableStyle([('VALIGN',(0,0),(-1,-1),'TOP'),('LEFTPADDING',(0,0),(-1,-1),2),('RIGHTPADDING',(0,0),(-1,-1),5),('TOPPADDING',(0,0),(-1,-1),0),('BOTTOMPADDING',(0,0),(-1,-1),0)]))
-    story.append(remarks)
-    story.append(Spacer(1, 5))
-
-    fee_text = setting('school_fees_mobile_money') or setting('fees_mobile_money') or ''
-    if fee_text:
-        story.append(Paragraph(f"<b>SCHOOL FEES MOBILE MONEY NUMBER:</b> {fee_text}", ParagraphStyle('FeeLine', parent=remarks_style, alignment=TA_CENTER, fontName='Helvetica-Bold')))
-    else:
-        story.append(Paragraph('SCHOOL FEES MOBILE MONEY NUMBER: ........................................................', ParagraphStyle('FeeLine', parent=remarks_style, alignment=TA_CENTER, fontName='Helvetica-Bold')))
-
-    grade_rows = [
-        [Paragraph('<b>Score Range</b>',grade_head), Paragraph('<b>Grade</b>',grade_head), Paragraph('<b>Achievement Level</b>',grade_head), Paragraph('<b>Descriptor</b>',grade_head)],
-        ['80-100','A',Paragraph('<b>Exceptional achievement</b>',grade_style),'Demonstrates an exceptional level of competence by applying innovatively and skills in real life situations creatively'],
-        ['70-79','B',Paragraph('<b>Outstanding performance</b>',grade_style),'Demonstrates a high level of competency by applying the acquired knowledge and skills in real life situations.'],
-        ['60-69','C',Paragraph('<b>Satisfactory performance</b>',grade_style),'Demonstrates an adequate level of competency by applying the acquired knowledge and skills in real life situations.'],
-        ['50-59','D',Paragraph('<b>Basic understanding</b>',grade_style),'Demonstrates a minimum level of competency by applying the acquired knowledge and skills in real life situations.'],
-        ['0-49','E',Paragraph('<b>Elementary understanding</b>',grade_style),'Demonstrates below the basic level of competency by applying the acquired knowledge and skills in real life situations.'],
-    ]
-    grade_data=[]
-    for ri,row in enumerate(grade_rows):
-        grade_data.append([x if isinstance(x,Paragraph) else Paragraph(str(x), grade_head if ri==0 else grade_style) for x in row])
-    gt=Table(grade_data,colWidths=[usable*0.17,usable*0.07,usable*0.17,usable*0.59],hAlign='LEFT')
-    gt.setStyle(TableStyle([
-        ('BACKGROUND',(0,0),(-1,0),colors.whitesmoke),('GRID',(0,0),(-1,-1),0.5,colors.grey),
-        ('VALIGN',(0,0),(-1,-1),'TOP'),('ALIGN',(1,1),(1,-1),'CENTER'),
-        ('LEFTPADDING',(0,0),(-1,-1),4),('RIGHTPADDING',(0,0),(-1,-1),4),
-        ('TOPPADDING',(0,0),(-1,-1),3),('BOTTOMPADDING',(0,0),(-1,-1),3),
-    ]))
-    story.append(gt)
-    story.append(Spacer(1, 5))
-    stamp = datetime.now().strftime('%A, %B %d, %Y   at: %I:%M:%S %p')
-    story.append(Paragraph(f"<b>Printed on:</b> {stamp} &nbsp;&nbsp;&nbsp; <b>This report is valid with an official stamp</b>",
-                           ParagraphStyle('ScienceFooter', parent=remarks_style, fontName='Helvetica-BoldOblique', alignment=TA_CENTER, fontSize=8.5)))
-
-    doc = SimpleDocTemplate(out, pagesize=A4, rightMargin=right, leftMargin=left, topMargin=18, bottomMargin=18,
-                            title=f"{l['first_name']} {l['last_name']} - A-Level Sciences Report Card")
-    doc.build(story)
-    out.seek(0)
-    return out
+def _make_arts_a_level_pdf(l, rows, comment, year, term):
+    """Single-page Arts report, following the reference card proportions."""
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.utils import ImageReader
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Paragraph
+    from reportlab.lib.enums import TA_LEFT, TA_CENTER
+    from xml.sax.saxutils import escape
+    from zoneinfo import ZoneInfo
+    out = io.BytesIO()
+    c = canvas.Canvas(out, pagesize=A4, pageCompression=1)
+    c.setTitle('SEESA A-Level Arts Report Card')
+    W,H=A4
+    c.scale(W/1024,H/1450)
+    def line(x,y,x2,y2,width=1.5):
+        c.setLineWidth(width); c.line(x,1450-y,x2,1450-y2)
+    def txt(s,x,y,size=19,font='Helvetica',align='left',maxw=None):
+        s=str(s if s is not None else '')
+        if maxw:
+            while size>6 and c.stringWidth(s,font,size)>maxw: size-=.5
+        c.setFont(font,size)
+        (c.drawCentredString if align=='center' else c.drawRightString if align=='right' else c.drawString)(x,1450-y,s)
+    def para(s,x,y,w,h,size=17,font='Helvetica',center=False,color='black'):
+        from reportlab.lib.colors import toColor
+        s=escape(str(s or '')).replace('\n','<br/>')
+        while True:
+            p=Paragraph(s,ParagraphStyle('arts',fontName=font,fontSize=size,leading=size*1.13,alignment=TA_CENTER if center else TA_LEFT,textColor=toColor(color)))
+            _,ph=p.wrap(w,h)
+            if ph<=h or size<=7: break
+            size-=.5
+        p.drawOn(c,x,1450-y-(h+ph)/2)
+    def rect(x,y,w,h,fill=False,width=1.5):
+        c.setLineWidth(width); c.rect(x,1450-y-h,w,h,stroke=1,fill=int(fill))
+    badge=_resolve_badge_path()
+    if badge:
+        c.drawImage(ImageReader(badge),85,1450-177,width=124,height=150,preserveAspectRatio=True,anchor='c',mask='auto')
+    txt(setting('school_name') or 'SEESA HIGH SCHOOL',554,65,57,'Times-Bold','center',740)
+    address=setting('school_address') or 'P.O Box 124 Kampala,\nMityana, Kassanda-Kyakatebe'
+    addr=address.splitlines()
+    if len(addr)==1: addr=[address]
+    contacts=addr+[('Email: '+(setting('school_email') or setting('email'))) if (setting('school_email') or setting('email')) else '',('Tel: '+(setting('school_phone') or setting('phone'))) if (setting('school_phone') or setting('phone')) else '']
+    para('\n'.join(x for x in contacts if x),220,79,660,100,20,'Times-Italic',True)
+    txt("'A' LEVEL END OF TERM ASSESSMENT REPORT CARD",510,200,25,'Times-Bold','center',840)
+    line(85,206,928,206,3)
+    txt('Name: '+str(l['first_name'])+' '+str(l['last_name'] or ''),85,229,21,'Helvetica-Bold',maxw=530)
+    txt('Term: '+str(term or '').upper().replace('TERM','').strip(),623,229,22,'Times-Bold',maxw=110)
+    txt('Year: '+str(year),750,229,22,'Times-Bold',maxw=180)
+    txt('Class: '+str(l['class_name']),85,271,22,'Times-Bold',maxw=140)
+    txt('Category: Arts',229,271,22,'Times-Bold',maxw=215)
+    tp=comment.get('total_points')
+    txt('Total Point: '+('' if tp is None else str(tp)),467,271,22,'Times-Bold',maxw=205)
+    txt('Combination: '+str(l['combination'] or ''),679,271,22,'Times-Bold',maxw=255)
+    # Keep the complete printed Arts subject list, even for unregistered subjects.
+    template=[('General Paper','S101',1),('Subsidiary ICT','S850',2),('Sub Mathematics','S475/1',1),('Economics','P220',2),('History','P210',2),('Christian Religious Education','P245',2),('Islamic Religious Education','P235',2),('Geography','P250',2),('Fine Art','P610',2),('Entrepreneurship','P230',2),('Luganda','P360',2),('Literature in English','P310',2)]
+    by={r['subject'].casefold():r for r in rows}
+    groups=[]
+    for name,code,n in template:
+        r=by.get(name.casefold(),{})
+        details=list(r.get('details') or [])
+        for i in range(len(details),n): details.append(('',None,None,None))
+        details=[(d[0] or (code if n==1 else f'{code}/{i+1}'),*d[1:]) for i,d in enumerate(details)]
+        groups.append((name,r,details))
+    xs=[85,242,310,390,470,543,615,847,937]
+    top=279; head=65; bottom=807
+    c.setFillColorRGB(0,0,0); rect(xs[0],top,xs[-1]-xs[0],head,True)
+    headers=['Subject Name','CODES','MID\n(Out of 20)','END\n(Out of 80)','TOTAL\nMARKS\n(%)','GRADE',"SUBJECT TEACHER’S\nREMARKS",'INITIALS']
+    for i,s in enumerate(headers):
+        para(s,xs[i]+4,top+3,xs[i+1]-xs[i]-8,head-6,17,'Times-Bold',True,'white')
+        if i: c.setStrokeColorRGB(1,1,1); line(xs[i],top,xs[i],top+head,1); c.setStrokeColorRGB(0,0,0)
+    c.setFillColorRGB(0,0,0)
+    rh=(bottom-top-head)/sum(len(d) for _,_,d in groups)
+    y=top+head
+    def fmt(v):
+        if v is None:return ''
+        v=float(v)
+        return f'{int(round(v)):02d}' if abs(v-round(v))<.05 else f'{v:.1f}'
+    for name,r,details in groups:
+        gh=rh*len(details)
+        for i,s in [(0,name),(5,r.get('grade')),(6,r.get('description')),(7,r.get('initials'))]:
+            para(s,xs[i]+5,y,xs[i+1]-xs[i]-10,gh,19 if i in (0,5) else 17,'Times-Bold' if i==5 else 'Helvetica',i!=0)
+        for j,d in enumerate(details):
+            yy=y+j*rh
+            for i,s in enumerate([d[0],fmt(d[1]),fmt(d[2]),fmt(d[3])],1):
+                para(s,xs[i]+2,yy,xs[i+1]-xs[i]-4,rh,17,'Helvetica',True)
+            if j:line(xs[1],yy,xs[5],yy,1.4)
+        y+=gh;line(xs[0],y,xs[-1],y)
+    for x in xs:line(x,top+head,x,bottom)
+    txt("Class Teacher's Remarks:",85,830,21,'Times-Bold');txt("Head Teacher's Remarks:",574,830,21,'Times-Bold')
+    for x,w,n in [(86,433,3),(575,343,5)]:
+        c.setDash(1,4)
+        for j in range(n):line(x,865+j*22,x+w,865+j*22,.7)
+        c.setDash()
+    para(comment.get('teacher_comment'),88,835,430,63,17)
+    para(comment.get('head_comment'),577,835,342,105,17)
+    txt('Signature:..............................................',85,932,18,'Times-Roman')
+    txt('Discipline/Conduct: '+str(comment.get('conduct') or ''),85,963,18,'Times-Roman',maxw=430)
+    txt('Next term commences on: '+(setting('next_term_date') or '........................'),85,1004,18,'Times-Roman',maxw=455)
+    txt('Fees balance: '+(setting('school_fees_balance') or '................................'),85,1045,18,'Times-Roman',maxw=450)
+    txt('Signature',574,974,18,'Times-Roman');txt('........................................',574,1015,18,'Times-Roman');txt('Official Stamp',710,1044,20,'Times-Italic','center')
+    fee=setting('school_fees_mobile_money') or setting('fees_mobile_money') or '................................'
+    txt('SCHOOL FEES MOBILE MONEY NUMBER-'+fee,512,1070,20,'Times-Bold','center',850)
+    gx=[92,241,303,452,936]; gy=[1080,1114,1161,1207,1254,1301,1356]
+    levels=['Exceptional achievement','Outstanding performance','Satisfactory performance','Basic understanding','Elementary understanding']
+    descriptors=['Demonstrates an exceptional level of competence by applying knowledge and skills in real life situations creatively.','Demonstrates a high level of competency by applying the acquired knowledge and skills in real life situations.','Demonstrates an adequate level of competency by applying the acquired knowledge and skills in real life situations.','Demonstrates a minimum level of competency by applying the acquired knowledge and skills in real life situations.','Demonstrates below the basic level of competency by applying the acquired knowledge and skills in real life situations.']
+    gr=[['Score Range','Grade','Achievement Level','Descriptor']]+[[a,b,d,e] for a,b,d,e in zip(['80-100','70-79','60-69','50-59','0-49'],'ABCDE',levels,descriptors)]
+    for x in gx:line(x,gy[0],x,gy[-1],.7)
+    for yy in gy:line(gx[0],yy,gx[-1],yy,.7)
+    for j,row in enumerate(gr):
+        for i,s in enumerate(row):para(s,gx[i]+7,gy[j],gx[i+1]-gx[i]-14,gy[j+1]-gy[j],16,'Times-Bold' if j==0 or i in (1,2) else 'Times-Roman',i==1)
+    now=datetime.now(ZoneInfo('Africa/Kampala'))
+    txt('Printed on: '+now.strftime('%A, %B %d, %Y'),75,1422,17,'Helvetica-BoldOblique',maxw=330)
+    txt('at: '+now.strftime('%I:%M:%S %p'),416,1422,17,'Helvetica-BoldOblique',maxw=145)
+    txt('This report is valid with an official stamp',927,1422,18,'Helvetica-BoldOblique','right',360)
+    c.showPage();c.save();out.seek(0);return out
 
 def make_pdf(lid, year, term, assessment):
     from reportlab.lib.pagesizes import A4
@@ -980,6 +1027,8 @@ def make_pdf(lid, year, term, assessment):
     l, rows, comment = data
     if l['level'] == 'A-Level' and (l['stream'] or '').strip().casefold() in ('science', 'sciences'):
         return _make_science_a_level_pdf(l, rows, comment, year, term)
+    if l['level'] == 'A-Level' and (l['stream'] or '').strip().casefold() == 'arts':
+        return _make_arts_a_level_pdf(l, rows, comment, year, term)
     out = io.BytesIO()
     styles = getSampleStyleSheet()
     badge_file = _resolve_badge_path()
@@ -1104,6 +1153,8 @@ def report_preview(lid):
     data = report_data(lid, y, t, a)
     if not data: abort(404)
     l, rows, comment = data
+    if l['level'] == 'A-Level' and (l['stream'] or '').strip().casefold() in ('arts','science','sciences'):
+        return page('Report preview', '''<h1>Report preview</h1><section class="panel"><div class="actions"><a class="btn" href="{{pdf}}" target="_blank">Open PDF preview</a><a class="btn" href="{{download}}">Download PDF</a></div><object type="application/pdf" data="{{pdf}}" style="width:100%;height:1100px"><p>Use Open PDF preview to view the report on this device.</p></object></section>''', pdf=url_for('learner_pdf',lid=lid,year=y,term=t,assessment=a,inline=1), download=url_for('learner_pdf',lid=lid,year=y,term=t,assessment=a))
     body = '''<h1>Report preview</h1><section class="panel"><div style="display:flex;align-items:flex-start;gap:14px"><img src="{{url_for('report_badge')}}" alt="SEESA Badge" style="width:76px;height:76px;object-fit:contain;flex-shrink:0"><div><h2 style="margin-top:0">{{school}}</h2><p>{{address}} · {{motto}}</p></div></div><h3>{{l.first_name}} {{l.last_name}} — {{l.class_name}} · {{term}} {{year}}</h3><div class="tablewrap"><table class="report-table"><tr><th>Subject</th><th>Mark / Total</th><th>Grade</th><th>Teacher remarks</th></tr>{% for r in rows %}<tr><td>{{r.subject}}</td><td>{{'%.1f'|format(r.total) if r.total is not none else ''}}</td><td>{{r.grade}}</td><td>{{r.description}}</td></tr>{% endfor %}</table></div><p>Class teacher: {{comment.teacher_comment}}</p><p>Head teacher: {{comment.head_comment}}</p><a class="btn" href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assessment)}}">Download PDF</a></section>'''
     return page('Report preview', body, school=setting('school_name'), address=setting('school_address'), motto=setting('school_motto'), l=l, rows=rows, comment=comment, term=t, year=y, assessment=a)
 
@@ -1116,7 +1167,7 @@ def learner_pdf(lid):
     with db() as c:
         l = c.execute('SELECT * FROM learners WHERE id=?', (lid,)).fetchone()
     fn = f"{l['first_name']}_{l['last_name']}_{l['admission_no'] or lid}.pdf"
-    return send_file(out, as_attachment=True, download_name=fn, mimetype='application/pdf')
+    return send_file(out, as_attachment=request.args.get('inline') != '1', download_name=fn, mimetype='application/pdf')
 
 @app.route('/reports/class.zip')
 @login_required
