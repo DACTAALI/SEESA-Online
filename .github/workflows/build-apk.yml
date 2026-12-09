@@ -2,11 +2,8 @@ name: Build SEESA APK
 on:
   workflow_dispatch:
   push:
-    paths:
-      - 'app/**'
-      - '*.gradle'
-      - 'seesa budge.jpg'
-      - '.github/workflows/build-apk.yml'
+    branches:
+      - main
 permissions:
   contents: read
 jobs:
