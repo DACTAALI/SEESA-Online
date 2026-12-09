@@ -107,6 +107,23 @@ def init_db():
         if 'coursework' in cols:
             c.execute('ALTER TABLE marks DROP COLUMN coursework')
 
+def academic_init():
+    with db() as c:
+        c.execute("CREATE TABLE IF NOT EXISTS academic_options(kind TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY(kind,name))")
+        if not c.execute("SELECT 1 FROM settings WHERE key='academic_setup_initialized'").fetchone():
+            for kind, names in [('class', ['S.1','S.2','S.3','S.4','S.5','S.6']), ('set',['MID TERM','END OF TERM']), ('type',['INTERNAL','EXTERNAL'])]:
+                c.executemany('INSERT OR IGNORE INTO academic_options VALUES(?,?)', [(kind,n) for n in names])
+            c.execute("INSERT OR IGNORE INTO academic_options SELECT 'class',class_name FROM learners WHERE trim(class_name)<>''")
+            c.execute("INSERT OR IGNORE INTO academic_options SELECT 'class',class_name FROM assessments WHERE trim(class_name)<>''")
+            c.execute("INSERT OR IGNORE INTO academic_options SELECT 'set',assessment FROM assessments WHERE trim(assessment)<>''")
+            c.execute("INSERT INTO settings VALUES('academic_setup_initialized','1')")
+        c.execute("CREATE TABLE IF NOT EXISTS academic_set_types(set_name TEXT PRIMARY KEY, type_name TEXT NOT NULL)")
+
+def academic_options(kind):
+    with db() as c:
+        return [r[0] for r in c.execute('SELECT name FROM academic_options WHERE kind=? ORDER BY name',(kind,))]
+
+
 def setting(k):
     with db() as c:
         r = c.execute('SELECT value FROM settings WHERE key=?', (k,)).fetchone()
@@ -332,6 +349,7 @@ LAYOUT = '''<!doctype html>
 {% for endpoint,label,icon,related in [
 ('dashboard','Dashboard','M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z','dashboard'),
 ('learners','Learners','M16 7a4 4 0 1 1 -8 0 4 4 0 0 1 8 0z M4 21v-3a8 8 0 0 1 16 0v3z','learners edit_learner learner_subjects'),
+('academic_setup','Academic Setup','M4 4h16v16H4z M8 9h8 M8 14h8','academic_setup'),
 ('subjects','Subjects','M4 3h16v18H4z M8 7h8 M8 11h8 M8 15h6','subjects'),
 ('marks','Marks Entry','M4 17l-1 5 5-1 12-12-4-4z M14 7l4 4','marks'),
 ('reports','Report Cards','M5 3h10l4 4v14H5z M15 3v5h4 M8 12h8 M8 16h8','reports report_preview'),
@@ -344,6 +362,10 @@ LAYOUT = '''<!doctype html>
 '''
 
 def page(title, body, **ctx):
+    ctx.setdefault('academic_classes', academic_options('class'))
+    ctx.setdefault('academic_sets', academic_options('set'))
+    with db() as c:
+        ctx.setdefault('academic_set_types', dict(c.execute('SELECT set_name,type_name FROM academic_set_types').fetchall()))
     content = render_template_string(body, **ctx)
     return render_template_string(LAYOUT, title=title, content=content, school_name=setting('school_name') or 'SEESA HIGH SCHOOL')
 
@@ -354,6 +376,51 @@ def login_required(fn):
             return redirect(url_for('login', next=request.path))
         return fn(*a, **k)
     return inner
+
+@app.route('/academic-setup', methods=['GET','POST'])
+@login_required
+def academic_setup():
+    kinds = {'class':'Classes','type':'Exam types','set':'Exam sets'}
+    if request.method == 'POST':
+        kind = request.form.get('kind','')
+        name = ' '.join(request.form.get('name','').upper().split())
+        old = request.form.get('old','')
+        typ = request.form.get('exam_type','')
+        if kind not in kinds or not name or len(name)>100:
+            flash('Enter a valid name.'); return redirect(url_for('academic_setup'))
+        try:
+            with db() as c:
+                if old and not c.execute('SELECT 1 FROM academic_options WHERE kind=? AND name=?',(kind,old)).fetchone():
+                    raise ValueError('Original option not found.')
+                if kind=='set' and old in ('MID TERM','END OF TERM') and old!=name:
+                    raise ValueError('MID TERM and END OF TERM are reserved for the existing A-Level calculations.')
+                if old!=name and c.execute('SELECT 1 FROM academic_options WHERE kind=? AND upper(name)=upper(?)',(kind,name)).fetchone():
+                    raise ValueError('This name already exists.')
+                if kind=='set' and typ and not c.execute("SELECT 1 FROM academic_options WHERE kind='type' AND name=?",(typ,)).fetchone():
+                    raise ValueError('Choose a valid exam type.')
+                if old and old!=name:
+                    if kind=='class':
+                        c.execute('UPDATE learners SET class_name=? WHERE class_name=?',(name,old))
+                        c.execute('UPDATE assessments SET class_name=? WHERE class_name=?',(name,old))
+                    elif kind=='set':
+                        c.execute('UPDATE assessments SET assessment=? WHERE assessment=?',(name,old))
+                        c.execute('UPDATE academic_set_types SET set_name=? WHERE set_name=?',(name,old))
+                    else:
+                        c.execute('UPDATE academic_set_types SET type_name=? WHERE type_name=?',(name,old))
+                    c.execute('UPDATE academic_options SET name=? WHERE kind=? AND name=?',(name,kind,old))
+                elif not old:
+                    c.execute('INSERT INTO academic_options VALUES(?,?)',(kind,name))
+                if kind=='set':
+                    if typ: c.execute('INSERT INTO academic_set_types VALUES(?,?) ON CONFLICT(set_name) DO UPDATE SET type_name=excluded.type_name',(name,typ))
+                    else: c.execute('DELETE FROM academic_set_types WHERE set_name=?',(name,))
+            flash('Academic setup saved.')
+        except (ValueError,sqlite3.IntegrityError) as e:
+            flash('Unable to save: '+str(e))
+        return redirect(url_for('academic_setup'))
+    with db() as c:
+        assignments=dict(c.execute('SELECT set_name,type_name FROM academic_set_types').fetchall())
+    body = """<h1>Academic Setup</h1><p class="muted">Manage the existing classes and assessment options. Exam types classify exam sets; A-Level reports retain the existing Mid Term and End of Term calculation.</p>{% for kind,label in kinds.items() %}<section class="panel"><h3>{{label}}</h3><form method="post" class="grid"><input type="hidden" name="kind" value="{{kind}}"><div><label>New name</label><input name="name" required maxlength="100"></div>{% if kind=='set' %}<div><label>Exam type</label><select name="exam_type"><option value="">Unclassified</option>{% for t in types %}<option>{{t}}</option>{% endfor %}</select></div>{% endif %}<div style="align-self:end"><button>Add</button></div></form>{% for name in options[kind] %}<form method="post" class="grid"><input type="hidden" name="kind" value="{{kind}}"><input type="hidden" name="old" value="{{name}}"><div><input name="name" value="{{name}}" required maxlength="100" {{'readonly' if kind=='set' and name in ['MID TERM','END OF TERM'] else ''}}></div>{% if kind=='set' %}<div><select name="exam_type"><option value="">Unclassified</option>{% for t in types %}<option {{'selected' if assignments.get(name)==t else ''}}>{{t}}</option>{% endfor %}</select></div>{% endif %}<div><button class="secondary">Save changes</button></div></form>{% endfor %}</section>{% endfor %}"""
+    return page('Academic Setup',body,kinds=kinds,options={k:academic_options(k) for k in kinds},types=academic_options('type'),assignments=assignments)
 
 @app.route('/healthz')
 def health(): return 'ok', 200
@@ -438,7 +505,7 @@ def learners():
         return redirect(url_for('learners'))
     with db() as c:
         rows = c.execute('SELECT * FROM learners WHERE active=1 ORDER BY class_name,first_name,last_name').fetchall()
-    body = '''<h1>Learner register</h1><section class="panel"><h3>Register learner</h3><form method="post"><div class="grid"><div><label>First name *</label><input name="first_name" required></div><div><label>Last name</label><input name="last_name"></div><div><label>Level</label><select name="level"><option>O-Level</option><option>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}<option>{{x}}</option>{% endfor %}</select></div><div><label>Stream</label><select name="stream"><option value=""></option><option>Sciences</option><option>Arts</option></select></div><div><label>Gender</label><select name="gender"><option></option><option>Male</option><option>Female</option></select></div><div><label>Admission number</label><input name="admission_no"></div><div><label>Index number</label><input name="index_no"></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Combination</label><input name="combination"></div><div><label>Guardian</label><input name="guardian"></div><div><label>Phone</label><input name="phone"></div></div><div class="actions"><button>Save learner</button></div></form></section><section class="panel"><h3>Import learners (CSV)</h3><form method="post" action="{{url_for('import_learners')}}" enctype="multipart/form-data"><input type="file" name="file" accept=".csv,.xlsx,.xls" required><button>Import file</button></form><p class="muted small">Imports match admission number, index number, or learner name and update existing records without overwriting fields with blank cells.</p></section><section class="panel"><h3>Learners ({{rows|length}})</h3><form method="get" class="grid"><div><label>Search name / admission</label><input name="q" value="{{q}}"></div><div><label>Class</label><select name="class"><option value="">All</option>{% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}<option {{'selected' if x==cls else ''}}>{{x}}</option>{% endfor %}</select></div><div><label>Level</label><select name="level"><option value="">All</option><option {{'selected' if level=='O-Level' else ''}}>O-Level</option><option {{'selected' if level=='A-Level' else ''}}>A-Level</option></select></div><div style="align-self:end"><button>Filter</button></div></form><div class="tablewrap"><table><tr><th>Name</th><th>Level</th><th>Class</th><th>Admission</th><th>Combination</th><th></th></tr>{% for l in rows %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.combination or ''}}</td><td><a href="{{url_for('edit_learner',lid=l.id)}}">Edit</a> · {% if l.level=='A-Level' %}<a href="{{url_for('learner_subjects',lid=l.id)}}">Subjects</a> · {% endif %}<form class="inline" method="post" action="{{url_for('delete_learner',lid=l.id)}}" onsubmit="return confirm('Delete this learner?')"><button class="secondary">Delete</button></form></td></tr>{% else %}<tr><td colspan="6">No matching learners.</td></tr>{% endfor %}</table></div></section>'''
+    body = '''<h1>Learner register</h1><section class="panel"><h3>Register learner</h3><form method="post"><div class="grid"><div><label>First name *</label><input name="first_name" required></div><div><label>Last name</label><input name="last_name"></div><div><label>Level</label><select name="level"><option>O-Level</option><option>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option>{{x}}</option>{% endfor %}</select></div><div><label>Stream</label><select name="stream"><option value=""></option><option>Sciences</option><option>Arts</option></select></div><div><label>Gender</label><select name="gender"><option></option><option>Male</option><option>Female</option></select></div><div><label>Admission number</label><input name="admission_no"></div><div><label>Index number</label><input name="index_no"></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Combination</label><input name="combination"></div><div><label>Guardian</label><input name="guardian"></div><div><label>Phone</label><input name="phone"></div></div><div class="actions"><button>Save learner</button></div></form></section><section class="panel"><h3>Import learners (CSV)</h3><form method="post" action="{{url_for('import_learners')}}" enctype="multipart/form-data"><input type="file" name="file" accept=".csv,.xlsx,.xls" required><button>Import file</button></form><p class="muted small">Imports match admission number, index number, or learner name and update existing records without overwriting fields with blank cells.</p></section><section class="panel"><h3>Learners ({{rows|length}})</h3><form method="get" class="grid"><div><label>Search name / admission</label><input name="q" value="{{q}}"></div><div><label>Class</label><select name="class"><option value="">All</option>{% for x in academic_classes %}<option {{'selected' if x==cls else ''}}>{{x}}</option>{% endfor %}</select></div><div><label>Level</label><select name="level"><option value="">All</option><option {{'selected' if level=='O-Level' else ''}}>O-Level</option><option {{'selected' if level=='A-Level' else ''}}>A-Level</option></select></div><div style="align-self:end"><button>Filter</button></div></form><div class="tablewrap"><table><tr><th>Name</th><th>Level</th><th>Class</th><th>Admission</th><th>Combination</th><th></th></tr>{% for l in rows %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.combination or ''}}</td><td><a href="{{url_for('edit_learner',lid=l.id)}}">Edit</a> · {% if l.level=='A-Level' %}<a href="{{url_for('learner_subjects',lid=l.id)}}">Subjects</a> · {% endif %}<form class="inline" method="post" action="{{url_for('delete_learner',lid=l.id)}}" onsubmit="return confirm('Delete this learner?')"><button class="secondary">Delete</button></form></td></tr>{% else %}<tr><td colspan="6">No matching learners.</td></tr>{% endfor %}</table></div></section>'''
     q = request.args.get('q', '').strip()
     cls = request.args.get('class', '')
     level = request.args.get('level', '')
@@ -459,7 +526,7 @@ def edit_learner(lid):
             c.execute('UPDATE learners SET level=?,class_name=?,stream=?,admission_no=?,index_no=?,first_name=?,last_name=?,gender=?,year=?,combination=?,guardian=?,phone=? WHERE id=?', (f['level'], f['class_name'], f.get('stream', ''), f.get('admission_no', ''), f.get('index_no', ''), f['first_name'], f.get('last_name', ''), f.get('gender', ''), int(f.get('year') or date.today().year), f.get('combination', ''), f.get('guardian', ''), f.get('phone', ''), lid))
         flash('Learner updated.')
         return redirect(url_for('learners'))
-    body = '''<h1>Edit learner</h1><section class="panel"><form method="post"><div class="grid">{% for key,label in fields %}<div><label>{{label}}</label>{% if key=='level' %}<select name="level"><option {{'selected' if r.level=='O-Level'}}>O-Level</option><option {{'selected' if r.level=='A-Level'}}>A-Level</option></select>{% elif key=='class_name' %}<select name="class_name">{% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}<option {{'selected' if r.class_name==x}}>{{x}}</option>{% endfor %}</select>{% elif key=='stream' %}<select name="stream"><option value=""></option>{% for x in stream_options %}<option {{'selected' if (r.stream or '').casefold()==x.casefold()}}>{{x}}</option>{% endfor %}</select>{% elif key=='year' %}<select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if r.year==y}}>{{y}}</option>{% endfor %}</select>{% else %}<input name="{{key}}" value="{{r[key] or ''}}">{% endif %}</div>{% endfor %}</div><div class="actions"><button>Save changes</button><a class="btn secondary" href="{{url_for('learners')}}">Cancel</a></div></form></section>'''
+    body = '''<h1>Edit learner</h1><section class="panel"><form method="post"><div class="grid">{% for key,label in fields %}<div><label>{{label}}</label>{% if key=='level' %}<select name="level"><option {{'selected' if r.level=='O-Level'}}>O-Level</option><option {{'selected' if r.level=='A-Level'}}>A-Level</option></select>{% elif key=='class_name' %}<select name="class_name">{% for x in academic_classes %}<option {{'selected' if r.class_name==x}}>{{x}}</option>{% endfor %}</select>{% elif key=='stream' %}<select name="stream"><option value=""></option>{% for x in stream_options %}<option {{'selected' if (r.stream or '').casefold()==x.casefold()}}>{{x}}</option>{% endfor %}</select>{% elif key=='year' %}<select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if r.year==y}}>{{y}}</option>{% endfor %}</select>{% else %}<input name="{{key}}" value="{{r[key] or ''}}">{% endif %}</div>{% endfor %}</div><div class="actions"><button>Save changes</button><a class="btn secondary" href="{{url_for('learners')}}">Cancel</a></div></form></section>'''
     fields = [('first_name', 'First name'), ('last_name', 'Last name'), ('level', 'Level'), ('class_name', 'Class'), ('stream', 'Stream'), ('admission_no', 'Admission number'), ('index_no', 'Index number'), ('gender', 'Gender'), ('year', 'Year'), ('combination', 'Combination'), ('guardian', 'Guardian'), ('phone', 'Phone')]
     stream_options = ['Sciences', 'Arts']
     if r['stream'] and r['stream'].casefold() not in {'sciences', 'science', 'arts'}:
@@ -575,7 +642,7 @@ def toggle_subject(sid):
 @login_required
 def marks():
     level = request.values.get('level', 'O-Level')
-    cls = request.values.get('class_name', 'S.1')
+    cls = request.values.get('class_name', academic_options('class')[0])
     year = int(request.values.get('year') or date.today().year)
     term = request.values.get('term', 'TERM 1')
     assess = request.values.get('assessment', 'END OF TERM')
@@ -653,7 +720,7 @@ def marks():
           <option {{'selected' if level=='A-Level'}}>A-Level</option>
         </select></div>
         <div><label>Class</label><select name="class_name" onchange="this.form.submit()">
-          {% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}
+          {% for x in academic_classes %}
           <option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}
         </select></div>
         <div><label>Year</label><select name="year" onchange="this.form.submit()">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div>
@@ -662,8 +729,8 @@ def marks():
           <option {{'selected' if term==x}}>{{x}}</option>{% endfor %}
         </select></div>
         <div><label>Assessment</label><select name="assessment" onchange="this.form.submit()">
-          {% for x in ['MID TERM','END OF TERM'] %}
-          <option {{'selected' if assess==x}}>{{x}}</option>{% endfor %}
+          {% for x in academic_sets %}
+          <option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}
         </select></div>
         <div><label>Subject</label><select name="subject_id" onchange="this.form.submit()">
           {% for s in subs %}
@@ -711,10 +778,10 @@ def marks():
 @app.route('/reports')
 @login_required
 def reports():
-    level = request.args.get('level', 'O-Level'); cls = request.args.get('class_name', 'S.1'); year = int(request.args.get('year') or date.today().year); term = request.args.get('term', 'TERM 1'); assess = request.args.get('assessment', 'END OF TERM')
+    level = request.args.get('level', 'O-Level'); cls = request.args.get('class_name', academic_options('class')[0]); year = int(request.args.get('year') or date.today().year); term = request.args.get('term', 'TERM 1'); assess = request.args.get('assessment', 'END OF TERM')
     with db() as c:
         ls = c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? ORDER BY first_name,last_name', (level, cls)).fetchall()
-    body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level" onchange="this.form.submit()"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name" onchange="this.form.submit()">{% for x in ['S.1','S.2','S.3','S.4','S.5','S.6'] %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year" onchange="this.form.submit()">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term" onchange="this.form.submit()">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment" onchange="this.form.submit()">{% for x in ['MID TERM','END OF TERM'] %}<option {{'selected' if assess==x}}>{{x}}</option>{% endfor %}</select></div><div style="align-self:end"><button>Show class</button></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a></div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>Level</th><th>Class</th><th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a></td></tr>{% endfor %}</table></div></section>'''
+    body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level" onchange="this.form.submit()"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name" onchange="this.form.submit()">{% for x in academic_classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year" onchange="this.form.submit()">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term" onchange="this.form.submit()">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment" onchange="this.form.submit()">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}</select></div><div style="align-self:end"><button>Show class</button></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a></div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>Level</th><th>Class</th><th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a></td></tr>{% endfor %}</table></div></section>'''
     return page('Report Cards', body, level=level, cls=cls, year=year, years=list(range(2026, 2051)), term=term, assess=assess, ls=ls)
 
 def _make_science_a_level_pdf(l, rows, comment, year, term):
@@ -1055,7 +1122,7 @@ def learner_pdf(lid):
 @login_required
 def class_pdf():
     import zipfile
-    level = request.args.get('level', 'O-Level'); cls = request.args.get('class_name', 'S.1'); y = int(request.args.get('year') or date.today().year); term = request.args.get('term', 'TERM 1'); ass = request.args.get('assessment', 'END OF TERM')
+    level = request.args.get('level', 'O-Level'); cls = request.args.get('class_name', academic_options('class')[0]); y = int(request.args.get('year') or date.today().year); term = request.args.get('term', 'TERM 1'); ass = request.args.get('assessment', 'END OF TERM')
     with db() as c:
         ls = c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=?', (level, cls)).fetchall()
     out = io.BytesIO()
@@ -1069,7 +1136,7 @@ def class_pdf():
 @app.route('/reports/export.csv')
 @login_required
 def export_marks():
-    level = request.args.get('level', 'O-Level'); cls = request.args.get('class_name', 'S.1'); y = int(request.args.get('year') or date.today().year); term = request.args.get('term', 'TERM 1'); ass = request.args.get('assessment', 'END OF TERM')
+    level = request.args.get('level', 'O-Level'); cls = request.args.get('class_name', academic_options('class')[0]); y = int(request.args.get('year') or date.today().year); term = request.args.get('term', 'TERM 1'); ass = request.args.get('assessment', 'END OF TERM')
     aid = ensure_assessment(level, cls, y, term, ass)
     out = io.StringIO()
     w = csv.writer(out)
@@ -1209,6 +1276,7 @@ if not os.path.exists(DB_PATH) and os.path.exists(os.path.join(BASE_DIR, 'seesa_
     shutil.copy2(os.path.join(BASE_DIR, 'seesa_reports.db'), DB_PATH)
 
 init_db()
+academic_init()
 _ensure_badge_file()
 
 if __name__ == '__main__':
