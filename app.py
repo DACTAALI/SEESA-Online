@@ -671,19 +671,36 @@ def import_marks_excel():
                 if any(headers.count(h) != 1 for h in required):
                     raise ValueError('Use the template headings exactly as provided.')
                 pos = {h: headers.index(h) for h in required}
+                if headers.count('LEARNER NAME') == 1: pos['LEARNER NAME'] = headers.index('LEARNER NAME')
                 def value(row, h):
+                    if h not in pos: return None
                     i = pos[h]
                     return row[i] if i < len(row) else None
                 with db() as c:
-                    learners = {r['id'] for r in c.execute('SELECT id FROM learners WHERE active=1 AND level=? AND class_name=? AND year=?', (level, cls, int(year)))}
+                    learner_rows = list(c.execute('SELECT id,first_name,last_name FROM learners WHERE active=1 AND level=? AND class_name=? AND year=?', (level, cls, int(year))))
+                    learners = {r['id'] for r in learner_rows}
+                    def name_key(name):
+                        return ' '.join(str(name or '').casefold().split())
+                    by_name = {}
+                    for r in learner_rows:
+                        for key in {name_key((r['first_name'] or '')+' '+(r['last_name'] or '')), name_key((r['last_name'] or '')+' '+(r['first_name'] or ''))}:
+                            if key: by_name.setdefault(key, set()).add(r['id'])
                     subjects = {r['name'].strip().casefold(): r for r in c.execute('SELECT id,name,paper_count FROM subjects WHERE active=1 AND level=?', (level,))}
                     pending = {}
                     for n, row in enumerate(rows, 2):
                         if not any(v is not None and str(v).strip() for v in row): continue
                         try:
                             raw = value(row, 'LEARNER ID')
-                            lid = int(str(raw).strip()) if not isinstance(raw, float) else int(raw) if raw.is_integer() else -1
-                            if lid not in learners: raise ValueError('Learner ID is not registered in the selected class, level and year.')
+                            name = name_key(value(row, 'LEARNER NAME'))
+                            if raw is None or not str(raw).strip():
+                                matches = by_name.get(name, set())
+                                if not matches: raise ValueError('No registered learner matches name: ' + str(value(row, 'LEARNER NAME') or '(blank)'))
+                                if len(matches) != 1: raise ValueError('Ambiguous learner name; supply the correct learner ID.')
+                                lid = next(iter(matches))
+                            else:
+                                lid = int(str(raw).strip()) if not isinstance(raw, float) else int(raw) if raw.is_integer() else -1
+                                if lid not in learners: raise ValueError('Learner ID is not registered in the selected class, level and year.')
+                                if name and lid not in by_name.get(name, set()): raise ValueError('Learner ID and name do not match.')
                             s = subjects.get(str(value(row, 'SUBJECT') or '').strip().casefold())
                             if not s: raise ValueError('Subject not found for selected level.')
                             vals = []
@@ -713,7 +730,7 @@ def import_marks_excel():
                 book.close()
         except Exception as e:
             flash('Import failed: ' + str(e))
-    body = '''<h1>Import marks</h1><section class="panel"><p>Select the examination details, download the class template, enter raw marks out of 100 and upload it. Blank marks do not overwrite saved marks. Existing nonblank marks will be updated.</p><form method="post" enctype="multipart/form-data"><div class="grid">
+    body = '''<h1>Import marks</h1><section class="panel"><p>Select the examination details, download the class template, enter raw marks out of 100 and upload it. Learner IDs may be blank if the registered learner name matches uniquely in the selected class and year. Blank marks do not overwrite saved marks. Existing nonblank marks will be updated.</p><form method="post" enctype="multipart/form-data"><div class="grid">
     {% for key,label,options,current in fields %}<div><label>{{label}}</label><select name="{{key}}">{% for x in options %}<option {{'selected' if x|string==current|string}}>{{x}}</option>{% endfor %}</select></div>{% endfor %}</div>
     <div class="actions"><button type="submit" formaction="{{url_for('marks_import_template')}}" formmethod="get" formnovalidate>Download Excel template</button></div><label>Excel marks file (.xlsx)</label><input type="file" name="file" accept=".xlsx" required><button onclick="return confirm('Import marks and update existing nonblank scores?')">Import marks</button></form>{% if errors %}<h3>Import errors</h3>{% for e in errors %}<p>{{e}}</p>{% endfor %}{% endif %}</section>'''
     return page('Import marks', body, errors=errors, fields=[('level','Level',['O-Level','A-Level'],level),('class_name','Class',classes,cls),('year','Year',years,year),('term','Term',terms,term),('assessment','Exam set',assessments,assess)])
