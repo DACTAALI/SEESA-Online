@@ -91,6 +91,7 @@ def init_db():
         c.executescript(SCHEMA)
         defaults = {
             'school_name': 'SEESA HIGH SCHOOL',
+            'school_postal_address': '',
             'school_address': 'Mityana, Uganda',
             'school_motto': '',
             'head_teacher': '',
@@ -784,6 +785,25 @@ def reports():
     body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level" onchange="this.form.submit()"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name" onchange="this.form.submit()">{% for x in academic_classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year" onchange="this.form.submit()">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term" onchange="this.form.submit()">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment" onchange="this.form.submit()">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}</select></div><div style="align-self:end"><button>Show class</button></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a></div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>Level</th><th>Class</th><th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a></td></tr>{% endfor %}</table></div></section>'''
     return page('Report Cards', body, level=level, cls=cls, year=year, years=list(range(2026, 2051)), term=term, assess=assess, ls=ls)
 
+def school_address_lines():
+    postal = (setting('school_postal_address') or '').strip()
+    address = (setting('school_address') or '').strip()
+    lines = []
+    for value in (postal, address):
+        for line in value.splitlines():
+            line = line.strip()
+            if line and line.casefold().rstrip(',') not in [x.casefold().rstrip(',') for x in lines]:
+                lines.append(line)
+    return lines
+
+def school_telephone_lines():
+    """Keep two telephone numbers per centred report line."""
+    import re
+    raw = (setting('school_phone') or setting('phone') or '').strip()
+    raw = re.sub(r'^tel(?:ephone)?\s*:?\s*', '', raw, flags=re.I)
+    numbers = [n.strip() for n in re.split(r'[/,;\n]+|\s+(?=\+?\d{9,})', raw) if n.strip()]
+    return [('Tel: ' if i == 0 else '') + ' / '.join(numbers[i:i+2]) for i in range(0, len(numbers), 2)]
+
 def _make_science_a_level_pdf(l, rows, comment, year, term):
     """Single-page Sciences report, following the reference card proportions."""
     from reportlab.pdfgen import canvas
@@ -822,10 +842,8 @@ def _make_science_a_level_pdf(l, rows, comment, year, term):
     if badge:
         c.drawImage(ImageReader(badge),85,1450-177,width=124,height=150,preserveAspectRatio=True,anchor='c',mask='auto')
     txt(setting('school_name') or 'SEESA HIGH SCHOOL',554,65,57,'Times-Bold','center',740)
-    address=setting('school_address') or 'P.O Box 124 Kampala,\nMityana, Kassanda-Kyakatebe'
-    addr=address.splitlines()
-    if len(addr)==1: addr=[address]
-    contacts=addr+[('Email: '+(setting('school_email') or setting('email'))) if (setting('school_email') or setting('email')) else '',('Tel: '+(setting('school_phone') or setting('phone'))) if (setting('school_phone') or setting('phone')) else '']
+    addr=school_address_lines()
+    contacts=addr+[('Email: '+(setting('school_email') or setting('email'))) if (setting('school_email') or setting('email')) else '']+school_telephone_lines()
     para('\n'.join(x for x in contacts if x),220,79,660,100,20,'Times-Italic',True)
     txt("'A' LEVEL END OF TERM ASSESSMENT REPORT CARD",510,200,25,'Times-Bold','center',840)
     line(85,206,928,206,3)
@@ -938,10 +956,8 @@ def _make_arts_a_level_pdf(l, rows, comment, year, term):
     if badge:
         c.drawImage(ImageReader(badge),85,1450-177,width=124,height=150,preserveAspectRatio=True,anchor='c',mask='auto')
     txt(setting('school_name') or 'SEESA HIGH SCHOOL',554,65,57,'Times-Bold','center',740)
-    address=setting('school_address') or 'P.O Box 124 Kampala,\nMityana, Kassanda-Kyakatebe'
-    addr=address.splitlines()
-    if len(addr)==1: addr=[address]
-    contacts=addr+[('Email: '+(setting('school_email') or setting('email'))) if (setting('school_email') or setting('email')) else '',('Tel: '+(setting('school_phone') or setting('phone'))) if (setting('school_phone') or setting('phone')) else '']
+    addr=school_address_lines()
+    contacts=addr+[('Email: '+(setting('school_email') or setting('email'))) if (setting('school_email') or setting('email')) else '']+school_telephone_lines()
     para('\n'.join(x for x in contacts if x),220,79,660,100,20,'Times-Italic',True)
     txt("'A' LEVEL END OF TERM ASSESSMENT REPORT CARD",510,200,25,'Times-Bold','center',840)
     line(85,206,928,206,3)
@@ -1034,7 +1050,8 @@ def make_pdf(lid, year, term, assessment):
     badge_file = _resolve_badge_path()
     title_block = [
         Paragraph(setting('school_name'), styles['Title']),
-        Paragraph(setting('school_address'), ParagraphStyle('addr', parent=styles['Normal'], alignment=TA_CENTER)),
+        *[Paragraph(__import__('html').escape(line), ParagraphStyle('addr', parent=styles['Normal'], alignment=TA_CENTER)) for line in school_address_lines()],
+        *[Paragraph(__import__('html').escape(line), ParagraphStyle('telephone', parent=styles['Normal'], alignment=TA_CENTER)) for line in school_telephone_lines()],
         Paragraph(setting('school_motto'), ParagraphStyle('motto', parent=styles['Normal'], alignment=TA_CENTER)),
     ]
     if badge_file:
@@ -1146,17 +1163,51 @@ def report_badge():
         abort(404)
     return send_file(badge_file, mimetype='image/png')
 
+def _report_preview_images(pdf_bytes):
+    """Render the actual PDF pages in memory for browsers and Android WebView."""
+    import base64
+    import pypdfium2 as pdfium
+    document = pdfium.PdfDocument(pdf_bytes)
+    images = []
+    try:
+        for index in range(len(document)):
+            pdf_page = document[index]
+            try:
+                bitmap = pdf_page.render(scale=2)
+                try:
+                    with bitmap.to_pil().copy() as image:
+                        buffer = io.BytesIO()
+                        image.save(buffer, format='PNG')
+                        images.append(base64.b64encode(buffer.getvalue()).decode('ascii'))
+                finally:
+                    bitmap.close()
+            finally:
+                pdf_page.close()
+    finally:
+        document.close()
+    return images
+
 @app.route('/reports/<int:lid>/preview')
 @login_required
 def report_preview(lid):
-    y = int(request.args.get('year') or date.today().year); t = request.args.get('term', 'TERM 1'); a = request.args.get('assessment', 'END OF TERM')
-    data = report_data(lid, y, t, a)
-    if not data: abort(404)
-    l, rows, comment = data
-    if l['level'] == 'A-Level' and (l['stream'] or '').strip().casefold() in ('arts','science','sciences'):
-        return page('Report preview', '''<h1>Report preview</h1><section class="panel"><div class="actions"><a class="btn" href="{{pdf}}" target="_blank">Open PDF preview</a><a class="btn" href="{{download}}">Download PDF</a></div><object type="application/pdf" data="{{pdf}}" style="width:100%;height:1100px"><p>Use Open PDF preview to view the report on this device.</p></object></section>''', pdf=url_for('learner_pdf',lid=lid,year=y,term=t,assessment=a,inline=1), download=url_for('learner_pdf',lid=lid,year=y,term=t,assessment=a))
-    body = '''<h1>Report preview</h1><section class="panel"><div style="display:flex;align-items:flex-start;gap:14px"><img src="{{url_for('report_badge')}}" alt="SEESA Badge" style="width:76px;height:76px;object-fit:contain;flex-shrink:0"><div><h2 style="margin-top:0">{{school}}</h2><p>{{address}} · {{motto}}</p></div></div><h3>{{l.first_name}} {{l.last_name}} — {{l.class_name}} · {{term}} {{year}}</h3><div class="tablewrap"><table class="report-table"><tr><th>Subject</th><th>Mark / Total</th><th>Grade</th><th>Teacher remarks</th></tr>{% for r in rows %}<tr><td>{{r.subject}}</td><td>{{'%.1f'|format(r.total) if r.total is not none else ''}}</td><td>{{r.grade}}</td><td>{{r.description}}</td></tr>{% endfor %}</table></div><p>Class teacher: {{comment.teacher_comment}}</p><p>Head teacher: {{comment.head_comment}}</p><a class="btn" href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assessment)}}">Download PDF</a></section>'''
-    return page('Report preview', body, school=setting('school_name'), address=setting('school_address'), motto=setting('school_motto'), l=l, rows=rows, comment=comment, term=t, year=y, assessment=a)
+    y = int(request.args.get('year') or date.today().year)
+    t = request.args.get('term', 'TERM 1')
+    a = request.args.get('assessment', 'END OF TERM')
+    out = make_pdf(lid, y, t, a)
+    if out is None: abort(404)
+    download = url_for('learner_pdf', lid=lid, year=y, term=t, assessment=a)
+    try:
+        images = _report_preview_images(out.getvalue())
+    except Exception:
+        app.logger.exception('Report preview rendering failed')
+        return page('Report preview', '<h1>Report preview</h1><section class="panel"><p>Report preview is temporarily unavailable. Please contact the system administrator.</p><a class="btn secondary" href="{{back}}">Back to reports</a><a class="btn" href="{{download}}">Download PDF</a></section>', back=url_for('reports'), download=download), 503
+    body = '''<h1>Report preview</h1><style>.preview-sheet{display:block;width:100%;height:auto;background:white;max-width:900px;margin:12px auto 24px;border:1px solid #d6dce3;box-shadow:0 2px 8px #0001}.preview-pages{overflow:auto}.preview-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.preview-sheet.zoomed{width:140%;max-width:none}@media print{.preview-toolbar,h1{display:none!important}.preview-sheet{width:100%;max-width:none;margin:0;border:0;box-shadow:none;break-after:page}.preview-sheet:last-child{break-after:auto}}</style><section class="panel"><div class="actions preview-toolbar"><a class="btn secondary" href="{{back}}">Back to reports</a><a class="btn" href="{{download}}">Download PDF</a><button type="button" class="secondary" onclick="document.querySelectorAll('.preview-sheet').forEach(function(i){i.classList.toggle('zoomed')})">Zoom in / out</button></div><div class="preview-pages">{% for image in images %}<img class="preview-sheet" src="data:image/png;base64,{{image}}" alt="Report page {{loop.index}}" decoding="async">{% endfor %}</div></section>'''
+    with db() as c:
+        learner = c.execute('SELECT level,class_name FROM learners WHERE id=?', (lid,)).fetchone()
+    back = url_for('reports', level=learner['level'], class_name=learner['class_name'], year=y, term=t, assessment=a) if learner else url_for('reports')
+    response = app.make_response(page('Report preview', body, images=images, download=download, back=back))
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
 
 @app.route('/reports/<int:lid>.pdf')
 @login_required
@@ -1227,14 +1278,14 @@ def delete_teacher(tid):
 @login_required
 def settings():
     if request.method == 'POST':
-        for k in ('school_name', 'school_address', 'school_motto', 'head_teacher', 'school_email', 'school_phone', 'school_fees_mobile_money', 'next_term_date', 'school_fees_balance'):
+        for k in ('school_name', 'school_postal_address', 'school_address', 'school_motto', 'head_teacher', 'school_email', 'school_phone', 'school_fees_mobile_money', 'next_term_date', 'school_fees_balance'):
             set_setting(k, request.form.get(k, ''))
         flash('School details saved.')
         return redirect(url_for('settings'))
     current_user, _ = get_admin_credentials()
     body = '''<h1>School settings and data tools</h1><section class="panel"><form method="post"><div class="grid">{% for k,label in fields %}<div><label>{{label}}</label><input name="{{k}}" value="{{values[k]}}"></div>{% endfor %}</div><div class="actions"><button>Save school details</button></div></form></section><section class="panel"><h3>Admin login credentials</h3><p class="muted small">Update your sign-in username, password, or both. Leave new password blank if you only want to change the username.</p><form method="post" action="{{url_for('update_credentials')}}"><div class="grid"><div><label>Current password *</label><input type="password" name="current_password" required></div><div><label>Username</label><input name="new_username" value="{{current_user}}" required></div><div><label>New password (optional)</label><input type="password" name="new_password" minlength="6" placeholder="Leave blank to keep current"></div><div><label>Confirm new password</label><input type="password" name="confirm_password" minlength="6"></div></div><div class="actions"><button>Update username / password</button></div></form></section><section class="panel"><h3>Import custom grading rules (CSV)</h3><p class="muted small">Required columns: level,min_mark,grade. Optional: subject,combination,description,points,priority.</p><form method="post" action="{{url_for('import_grades')}}" enctype="multipart/form-data"><input type="file" name="file" accept=".csv" required><button>Import grading rules</button></form></section><section class="panel"><h3>Database backup</h3><p>Download a copy of the live SQLite database.</p><a class="btn" href="{{url_for('backup')}}">Download database backup</a></section>'''
-    keys = ['school_name', 'school_address', 'school_motto', 'head_teacher', 'school_email', 'school_phone', 'school_fees_mobile_money', 'next_term_date', 'school_fees_balance']
-    labels = ['School name', 'School address', 'School motto', 'Head teacher', 'School email', 'School telephone', 'School fees mobile money number', 'Next term commencement date', 'Fees balance display']
+    keys = ['school_name', 'school_postal_address', 'school_address', 'school_motto', 'head_teacher', 'school_email', 'school_phone', 'school_fees_mobile_money', 'next_term_date', 'school_fees_balance']
+    labels = ['School name', 'Postal address', 'School address', 'School motto', 'Head teacher', 'School email', 'School telephone', 'School fees mobile money number', 'Next term commencement date', 'Fees balance display']
     return page('Settings', body, fields=list(zip(keys, labels)), values={k: setting(k) for k in keys}, current_user=current_user)
 
 @app.route('/settings/credentials', methods=['POST'])
