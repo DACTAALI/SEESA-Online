@@ -494,6 +494,7 @@ async function save(st){clearTimeout(st.timer);if(st.pending){await st.pending;r
    const r=await fetch(st.f.action||location.href,{method:'POST',body:data,headers:header,credentials:'same-origin',redirect:'error'});
    const j=await r.json();if(!r.ok||!j.ok)throw Error(j.message||'Save failed');
    st.baseline=sent;
+   if(j.stream!==null&&j.stream!==undefined&&st.f.querySelector('[data-derived-stream]'))st.f.querySelector('[data-derived-stream]').value=j.stream||'Select principal subjects';
    if(mode==='marks'){for(const [k,v] of data)if(k.startsWith('m_')&&st.f.elements[k]&&st.f.elements[k].value===v)st.dirty.delete(k);}
    if(j.edit_url){st.f.action=j.edit_url;st.mode='edit';st.marker.dataset.auto='edit';const a=document.createElement('a');a.className='btn secondary';a.href=location.href;a.textContent='Register another learner';st.marker.after(a);}
    if(j.old){let h=st.f.elements.old;if(!h){const fresh=st.f.cloneNode(true);fresh.reset();fresh.elements.name.value='';if(fresh.elements.exam_type)fresh.elements.exam_type.selectedIndex=0;st.f.before(fresh);setup(fresh.querySelector('[data-auto]'));h=document.createElement('input');h.type='hidden';h.name='old';st.f.append(h);}h.value=j.old;const current=st.f.elements.name;if(current&&current.value===data.get('name'))current.value=j.old;st.mode='edit';st.marker.dataset.auto='edit';const baseline=new URLSearchParams(sent);baseline.set('old',j.old);baseline.set('name',j.old);baseline.sort();st.baseline=baseline.toString();
@@ -574,7 +575,7 @@ def autosave_ack(response):
         'Teacher initials saved.', 'School details saved.'
     )) for m in messages) and response.status_code < 400
     result = jsonify(ok=success, message=' '.join(messages) or 'Not saved. Please check the entries or sign in again.',
-                     edit_url=getattr(g,'autosave_edit_url',None), old=getattr(g,'autosave_old',None))
+                     edit_url=getattr(g,'autosave_edit_url',None), old=getattr(g,'autosave_old',None), stream=getattr(g,'autosave_stream',None))
     result.status_code = 200 if success else 422
     result.headers['Cache-Control'] = 'no-store'
     return result
@@ -704,6 +705,80 @@ O_CORE = {
 }
 def o_key(name):
     return ''.join(ch for ch in name.casefold() if ch.isalnum())
+
+# A-Level stream is derived from principal subjects, never subsidiary maths.
+SCIENCE_STREAM_KEYS = {'math','maths','mathematics','mathematicsprincipal','principlemathematics','principalmathematics','physics','chemistry','biology','agriculture','agriculturalscience','foodandnutrition','foodnutrition','foodsandnutrition','foodsnutrition'}
+ARTS_STREAM_KEYS = {'history','geography','economics','entrepreneurship','christianreligiouseducation','cre','divinity','islamicreligiouseducation','ire','fineart','art','literature','literatureinenglish','luganda','english','englishlanguage'}
+
+def stream_subject_key(name):
+    return o_key(str(name or ''))
+
+def combination_principal(combination):
+    raw = str(combination or '').strip().upper()
+    # The system stores subsidiary subjects after a slash; also accept full names.
+    raw = re.split(r'/\s*(?=SUB|ICT\b|GP\b|GENERAL PAPER)|\bSUB(?:SIDIARY)?\b|\bGENERAL PAPER\b', raw, maxsplit=1)[0]
+    return raw.strip(' ,;+-')
+
+def infer_a_stream(combination, principal_names=(), previous=''):
+    principal = combination_principal(combination)
+    names = list(principal_names)
+    compact = re.sub(r'[^A-Z]', '', principal)
+    # Explicit choices disambiguate A (Agriculture/Fine Art), F and other codes.
+    # Do not use stale choices when the combination has been changed independently.
+    if len(names) == 3:
+        from itertools import permutations
+        code_sets = []
+        for n in names:
+            key = stream_subject_key(n)
+            codes = {str(n).strip()[0].upper()} if str(n).strip() else set()
+            if key in ('fineart','art'): codes.update('AF')
+            if key in ('agriculture','agriculturalscience'): codes.add('A')
+            if key in ('foodandnutrition','foodnutrition','foodsandnutrition','foodsnutrition'): codes.update('FN')
+            if key in ('christianreligiouseducation','cre','divinity'): codes.add('D')
+            if key in ('islamicreligiouseducation','ire'): codes.add('I')
+            if key in ('luganda','literature','literatureinenglish'): codes.add('L')
+            code_sets.append(codes)
+        matching = len(compact)==3 and any(all(ch in codes for ch,codes in zip(order,code_sets)) for order in permutations(compact))
+        if not principal or matching:
+            return 'Sciences' if any(stream_subject_key(n) in SCIENCE_STREAM_KEYS for n in names) else 'Arts'
+    parts = [stream_subject_key(x) for x in re.split(r'[,;+|/]', principal) if x.strip()]
+    if any(x in SCIENCE_STREAM_KEYS for x in parts):
+        return 'Sciences'
+    if parts and all(x in ARTS_STREAM_KEYS for x in parts):
+        return 'Arts'
+    # Conventional compact subject combinations: B/C/M/P are unambiguous.
+    # N is used for Nutrition. A and F may be ambiguous without subject names.
+    if len(compact) == 3 and re.fullmatch(r'[A-Z\s.,+-]+', principal):
+        if set(compact) & set('BCMPN'):
+            return 'Sciences'
+        if set(compact) <= set('HEGDILUTR'):
+            return 'Arts'
+    # Full subject names separated by whitespace (including Food & Nutrition).
+    if re.search(r'\b(?:MATHEMATICS|MATHS|MATH|PHYSICS|CHEMISTRY|BIOLOGY|AGRICULTURE|AGRICULTURAL SCIENCE|FOODS?\s*(?:AND|&)\s*NUTRITION|FOODS?\s+NUTRITION)\b', principal):
+        return 'Sciences'
+    if principal and parts and all(x in ARTS_STREAM_KEYS for x in parts):
+        return 'Arts'
+    if principal or names:
+        old = str(previous or '').strip().casefold()
+        return 'Sciences' if old in ('science','sciences') else 'Arts' if old=='arts' else ''
+    return ''
+
+def assign_a_stream(c, lid, previous=None):
+    learner = c.execute('SELECT level,combination,stream FROM learners WHERE id=?',(lid,)).fetchone()
+    if not learner or learner['level']!='A-Level':
+        return None
+    names = [r[0] for r in c.execute("SELECT s.name FROM learner_subjects ls JOIN subjects s ON s.id=ls.subject_id WHERE ls.learner_id=? AND ls.subject_type='principal' AND s.level='A-Level'",(lid,))]
+    value = infer_a_stream(learner['combination'], names, learner['stream'] if previous is None else previous)
+    if learner['stream'] != value:
+        c.execute('UPDATE learners SET stream=? WHERE id=?',(value,lid))
+    return value
+
+def backfill_a_streams():
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        for row in c.execute("SELECT id FROM learners WHERE level='A-Level'").fetchall():
+            assign_a_stream(c,row['id'])
+
 def o_group(name):
     return next((k for k,v in O_CORE.items() if o_key(name) in v), '')
 def o_junior(cls):
@@ -800,6 +875,7 @@ def learners():
                 except (ValueError,sqlite3.IntegrityError) as e:
                     flash(str(e)); return redirect(url_for('learners',year=year,level=level))
                 if ids is not None: o_save(c,cur.lastrowid,ids)
+                if level=='A-Level': g.autosave_stream=assign_a_stream(c,cur.lastrowid,previous='')
             g.autosave_edit_url = url_for('edit_learner',lid=cur.lastrowid)
             flash('Learner registered successfully.')
         return redirect(url_for('learners',year=year,level=level))
@@ -816,7 +892,7 @@ def learners():
         rows=[r for r in rows if q.casefold() in ' '.join(str(r[k] or '') for k in ('first_name','last_name','admission_no','lin','ple_index_no','index_no')).casefold()]
     if cls:
         rows=[r for r in rows if r['class_name']==cls]
-    body=selector+'''<section class="panel"><h3>Register learner — {{level}} {{year}}</h3><form method="post" action="{{url_for('learners')}}"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="level" value="{{level}}"><div class="grid"><div><label>Learner's name *</label><input name="learner_name" required></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option>{{x}}</option>{% endfor %}</select></div><div><label>Stream</label><select name="stream"><option value=""></option><option>Sciences</option><option>Arts</option></select></div><div><label>Gender</label><select name="gender"><option></option><option>Male</option><option>Female</option></select></div><div><label>Admission number</label><input name="admission_no"></div>{% if level=='A-Level' %}<div><label>Index number</label><input name="index_no"></div><div><label>Combination</label><input name="combination"></div>{% endif %}<div><label>Guardian</label><input name="guardian"></div><div><label>Phone</label><input name="phone"></div></div>''' + PLE_PANEL + O_PANEL + '''<div class="actions"><span data-auto="create" data-learner-create="1"></span></div></form></section><section class="panel"><h3>Import learners (CSV / Excel)</h3><form method="post" action="{{url_for('import_learners')}}" enctype="multipart/form-data"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="level" value="{{level}}"><input type="file" name="file" accept=".csv,.xlsx,.xls" required><button>Import file</button></form><p class="muted small">Imports use the selected academic year and level. For new O-Level learners include PLE Index Number and PLE Year. LIN is generated automatically. Blank cells do not overwrite saved fields.</p></section><section class="panel"><h3>Learners ({{rows|length}}) — {{level}} {{year}}</h3><form method="get" class="grid"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="level" value="{{level}}"><div><label>Search LIN / PLE index / name / admission</label><input name="q" value="{{q}}"></div><div><label>Class</label><select name="class"><option value="">All</option>{% for x in academic_classes %}<option {{'selected' if x==cls else ''}}>{{x}}</option>{% endfor %}</select></div><div style="align-self:end"><span data-auto="load"></span></div></form><div class="tablewrap"><table><tr><th>Learner's name</th><th>Level</th><th>Class</th><th>Admission</th>{% if level=='O-Level' %}<th>PLE index</th><th>PLE year</th><th>LIN</th>{% else %}<th>Index number</th><th>Combination</th>{% endif %}<th></th></tr>{% for l in rows %}<tr><td>{{l.first_name}} {{l.last_name or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td>{{l.admission_no or ''}}</td>{% if level=='O-Level' %}<td>{{l.ple_index_no or ''}}</td><td>{{l.ple_year or ''}}</td><td>{{l.lin or 'Not assigned'}}</td>{% else %}<td>{{l.index_no or ''}}</td><td>{{l.combination or ''}}</td>{% endif %}<td><a href="{{url_for('edit_learner',lid=l.id)}}">Edit</a> · {% if l.level=='A-Level' %}<a href="{{url_for('learner_subjects',lid=l.id)}}">Subjects</a> · {% endif %}<form class="inline" method="post" action="{{url_for('delete_learner',lid=l.id)}}" onsubmit="return confirm('Delete this learner?')"><button class="secondary">Delete</button></form></td></tr>{% else %}<tr><td colspan="{{8 if level=='O-Level' else 7}}">No matching learners.</td></tr>{% endfor %}</table></div></section>'''
+    body=selector+'''<section class="panel"><h3>Register learner — {{level}} {{year}}</h3><form method="post" action="{{url_for('learners')}}"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="level" value="{{level}}"><div class="grid"><div><label>Learner's name *</label><input name="learner_name" required></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option>{{x}}</option>{% endfor %}</select></div><div><label>Stream</label>{% if level=='A-Level' %}<input data-derived-stream readonly value="Automatically assigned on saving"><small>Based on principal subjects.</small>{% else %}<select name="stream"><option value=""></option><option>Sciences</option><option>Arts</option></select>{% endif %}</div><div><label>Gender</label><select name="gender"><option></option><option>Male</option><option>Female</option></select></div><div><label>Admission number</label><input name="admission_no"></div>{% if level=='A-Level' %}<div><label>Index number</label><input name="index_no"></div><div><label>Combination</label><input name="combination"></div>{% endif %}<div><label>Guardian</label><input name="guardian"></div><div><label>Phone</label><input name="phone"></div></div>''' + PLE_PANEL + O_PANEL + '''<div class="actions"><span data-auto="create" data-learner-create="1"></span></div></form></section><section class="panel"><h3>Import learners (CSV / Excel)</h3><form method="post" action="{{url_for('import_learners')}}" enctype="multipart/form-data"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="level" value="{{level}}"><input type="file" name="file" accept=".csv,.xlsx,.xls" required><button>Import file</button></form><p class="muted small">Imports use the selected academic year and level. For new O-Level learners include PLE Index Number and PLE Year. LIN is generated automatically. Blank cells do not overwrite saved fields.</p></section><section class="panel"><h3>Learners ({{rows|length}}) — {{level}} {{year}}</h3><form method="get" class="grid"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="level" value="{{level}}"><div><label>Search LIN / PLE index / name / admission</label><input name="q" value="{{q}}"></div><div><label>Class</label><select name="class"><option value="">All</option>{% for x in academic_classes %}<option {{'selected' if x==cls else ''}}>{{x}}</option>{% endfor %}</select></div><div style="align-self:end"><span data-auto="load"></span></div></form><div class="tablewrap"><table><tr><th>Learner's name</th><th>Level</th><th>Class</th><th>Admission</th>{% if level=='O-Level' %}<th>PLE index</th><th>PLE year</th><th>LIN</th>{% else %}<th>Index number</th><th>Combination</th><th>Stream</th>{% endif %}<th></th></tr>{% for l in rows %}<tr><td>{{l.first_name}} {{l.last_name or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td>{{l.admission_no or ''}}</td>{% if level=='O-Level' %}<td>{{l.ple_index_no or ''}}</td><td>{{l.ple_year or ''}}</td><td>{{l.lin or 'Not assigned'}}</td>{% else %}<td>{{l.index_no or ''}}</td><td>{{l.combination or ''}}</td><td>{{l.stream or 'Select principal subjects'}}</td>{% endif %}<td><a href="{{url_for('edit_learner',lid=l.id)}}">Edit</a> · {% if l.level=='A-Level' %}<a href="{{url_for('learner_subjects',lid=l.id)}}">Subjects</a> · {% endif %}<form class="inline" method="post" action="{{url_for('delete_learner',lid=l.id)}}" onsubmit="return confirm('Delete this learner?')"><button class="secondary">Delete</button></form></td></tr>{% else %}<tr><td colspan="{{8}}">No matching learners.</td></tr>{% endfor %}</table></div></section>'''
     return page('Learners',body,o_subjects=o_subjects,o_saved=[],ple_max_year=date.today().year,rows=rows,q=q,cls=cls,level=level,year=year,years=years)
 
 @app.route('/learners/<int:lid>/edit', methods=['GET', 'POST'])
@@ -842,9 +918,11 @@ def edit_learner(lid):
                 flash(str(e)); return redirect(url_for('edit_learner',lid=lid))
             if ids is not None: o_save(c,lid,ids)
             elif r['level'] != f['level']: c.execute('DELETE FROM learner_subjects WHERE learner_id=?',(lid,))
+            if f['level']=='A-Level':
+                g.autosave_stream=assign_a_stream(c,lid,previous=r['stream'] if r['level']=='A-Level' and r['combination']==f.get('combination','') else '')
         flash('Learner updated.')
         return redirect(url_for('learners',year=f.get('year'),level=f['level']))
-    body = '''<h1>Edit learner</h1><section class="panel"><form method="post"><div class="grid">{% for key,label in fields %}<div{% if key=='combination' %} id="combination-field"{% endif %}><label>{{label}}</label>{% if key=='learner_name' %}<input name="learner_name" value="{{r.first_name}}{% if r.last_name %} {{r.last_name}}{% endif %}" required>{% elif key=='level' %}<select name="level"><option {{'selected' if r.level=='O-Level'}}>O-Level</option><option {{'selected' if r.level=='A-Level'}}>A-Level</option></select>{% elif key=='class_name' %}<select name="class_name">{% for x in academic_classes %}<option {{'selected' if r.class_name==x}}>{{x}}</option>{% endfor %}</select>{% elif key=='stream' %}<select name="stream"><option value=""></option>{% for x in stream_options %}<option {{'selected' if (r.stream or '').casefold()==x.casefold()}}>{{x}}</option>{% endfor %}</select>{% elif key=='year' %}<select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if r.year==y}}>{{y}}</option>{% endfor %}</select>{% else %}<input name="{{key}}" value="{{r[key] or ''}}">{% endif %}</div>{% endfor %}</div>''' + PLE_PANEL + O_PANEL + '''<script>(function(){const p=document.getElementById('combination-field'), l=p.closest('form').elements.level;function refresh(){p.hidden=l.value==='O-Level';p.style.display=p.hidden?'none':'';p.querySelector('input').disabled=p.hidden;}l.addEventListener('change',refresh);refresh();})();</script>''' + '''<div class="actions"><span data-auto="edit"></span><a class="btn secondary" href="{{url_for('learners',year=r.year,level=r.level)}}">Back to learners</a></div></form></section>'''
+    body = '''<h1>Edit learner</h1><section class="panel"><form method="post"><div class="grid">{% for key,label in fields %}<div{% if key=='combination' %} id="combination-field"{% endif %}><label>{{label}}</label>{% if key=='learner_name' %}<input name="learner_name" value="{{r.first_name}}{% if r.last_name %} {{r.last_name}}{% endif %}" required>{% elif key=='level' %}<select name="level"><option {{'selected' if r.level=='O-Level'}}>O-Level</option><option {{'selected' if r.level=='A-Level'}}>A-Level</option></select>{% elif key=='class_name' %}<select name="class_name">{% for x in academic_classes %}<option {{'selected' if r.class_name==x}}>{{x}}</option>{% endfor %}</select>{% elif key=='stream' %}<input data-derived-stream readonly value="{{r.stream or 'Automatically assigned on saving'}}"><select name="stream"><option value=""></option>{% for x in stream_options %}<option {{'selected' if (r.stream or '').casefold()==x.casefold()}}>{{x}}</option>{% endfor %}</select>{% elif key=='year' %}<select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if r.year==y}}>{{y}}</option>{% endfor %}</select>{% else %}<input name="{{key}}" value="{{r[key] or ''}}">{% endif %}</div>{% endfor %}</div>''' + PLE_PANEL + O_PANEL + '''<script>(function(){const p=document.getElementById('combination-field'), l=p.closest('form').elements.level;function refresh(){p.hidden=l.value==='O-Level';p.style.display=p.hidden?'none':'';p.querySelector('input').disabled=p.hidden;const f=p.closest('form'),out=f.querySelector('[data-derived-stream]'),manual=f.elements.stream;out.hidden=p.hidden;out.style.display=p.hidden?'none':'';manual.hidden=!p.hidden;manual.style.display=p.hidden?'':'none';manual.disabled=!p.hidden;}l.addEventListener('change',refresh);refresh();})();</script>''' + '''<div class="actions"><span data-auto="edit"></span><a class="btn secondary" href="{{url_for('learners',year=r.year,level=r.level)}}">Back to learners</a></div></form></section>'''
     fields = [('learner_name', "Learner's name *"), ('level', 'Level'), ('class_name', 'Class'), ('stream', 'Stream'), ('admission_no', 'Admission number'), ('index_no', 'Index number'), ('gender', 'Gender'), ('year', 'Year'), ('combination', 'Combination'), ('guardian', 'Guardian'), ('phone', 'Phone')]
     stream_options = ['Sciences', 'Arts']
     if r['stream'] and r['stream'].casefold() not in {'sciences', 'science', 'arts'}:
@@ -937,7 +1015,9 @@ def import_learners():
                 if found:
                     c.execute('UPDATE learners SET ' + ','.join(k + '=?' for k in vals) + ' WHERE id=?', (*vals.values(), found['id'])); upd += 1
                 else:
-                    c.execute('INSERT INTO learners(' + ','.join(vals) + ') VALUES(' + ','.join('?' for _ in vals) + ')', tuple(vals.values())); ins += 1
+                    cur=c.execute('INSERT INTO learners(' + ','.join(vals) + ') VALUES(' + ','.join('?' for _ in vals) + ')', tuple(vals.values())); ins += 1
+                if level=='A-Level':
+                    assign_a_stream(c,found['id'] if found else cur.lastrowid,previous=found['stream'] if found and vals.get('combination',found['combination'])==found['combination'] else '')
         flash(f'Import complete: {ins} new, {upd} updated, {skip} skipped.')
     except Exception as e:
         flash('Import failed: ' + str(e))
@@ -967,6 +1047,7 @@ def learner_subjects(lid):
                 subname = c.execute('SELECT name FROM subjects WHERE id=?', (int(subsidiary),)).fetchone()['name'] if subsidiary else ''
                 combination = ''.join(n[0].upper() for n in names) + ('/SUB MATH' if 'MATH' in subname.upper() else '/SUB ICT')
                 c.execute('UPDATE learners SET combination=? WHERE id=?', (combination, lid))
+                g.autosave_stream=assign_a_stream(c,lid,previous='')
             flash('Learner subject selections and combination saved.')
             return redirect(url_for('learners',year=learner['year'],level=learner['level']))
     principal = [x for x in subs if not any(z in x['name'].upper() for z in ('SUB MATH', 'SUBSIDIARY MATHEMATICS', 'SUB ICT', 'SUBSIDIARY ICT', 'GENERAL PAPER')) and x['name'].upper() != 'GP']
@@ -2151,6 +2232,7 @@ with db() as c:
         if name not in groups:
             c.execute("INSERT OR IGNORE INTO subjects(level,name,paper_count) VALUES('O-Level',?,1)",(name,))
     ensure_o_elective_catalog(c)
+backfill_a_streams()
 _ensure_badge_file()
 
 if __name__ == '__main__':
