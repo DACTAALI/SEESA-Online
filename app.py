@@ -491,6 +491,56 @@ def dashboard():
     body = '''<h1>School overview</h1><p class="muted">Manage learners, subjects, marks and report cards.</p><div class="cards">{% for label,n in stats %}<div class="card"><div class="muted">{{label}}</div><div class="num">{{n}}</div></div>{% endfor %}</div><section class="panel"><h3>Getting started</h3><p>1. Register or import learners. 2. Set up subjects. 3. Register subject choices for learners as needed. 4. Select class, term and assessment to enter marks. 5. Preview and generate report cards.</p></section><section class="panel"><h3>Recently added learners</h3><div class="tablewrap"><table><tr><th>Name</th><th>Level</th><th>Class</th><th>Admission</th></tr>{% for l in recent %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td>{{l.admission_no or ''}}</td></tr>{% else %}<tr><td colspan="4">No learners yet.</td></tr>{% endfor %}</table></div></section>'''
     return page('Dashboard', body, stats=list(zip(['Active learners', 'A-Level learners', 'O-Level learners', 'Subjects'], counts)), recent=recent)
 
+
+# O-Level subject choices: existing unconfigured learners retain their legacy access.
+O_CORE = {
+    'Biology': ('biology',), 'Chemistry': ('chemistry',),
+    'Mathematics': ('mathematics','maths','math'), 'English': ('english','englishlanguage'),
+    'Physics': ('physics',), 'Geography': ('geography',),
+    'History': ('history','historyandpoliticaleducation','historypoliticaleducation','historyandpoliticaled'),
+    'Physical Education': ('physicaleducation','pe'), 'Entrepreneurship': ('entrepreneurship','entrepreneurshipeducation','ent')
+}
+def o_key(name):
+    return ''.join(ch for ch in name.casefold() if ch.isalnum())
+def o_group(name):
+    return next((k for k,v in O_CORE.items() if o_key(name) in v), '')
+def o_junior(cls):
+    return o_key(cls) in ('s1','s2','senior1','senior2')
+def o_catalog(c):
+    return [dict(r, group=o_group(r['name'])) for r in c.execute("SELECT id,name FROM subjects WHERE level='O-Level' AND active=1 ORDER BY name")]
+def o_choices(c, cls, raw):
+    catalog = o_catalog(c)
+    required = list(O_CORE) if o_junior(cls) else list(O_CORE)[:7]
+    core = []
+    for group in required:
+        matches = [r['id'] for r in catalog if r['group']==group]
+        if len(matches)!=1: raise ValueError('Configure exactly one active subject for '+group+' in Subjects.')
+        core.extend(matches)
+    try: elective = [int(x) for x in raw]
+    except (ValueError, TypeError): raise ValueError('Invalid elective selection.')
+    allowed = {r['id'] for r in catalog} - set(core)
+    if len(elective)!=2 or len(set(elective))!=2 or not set(elective)<=allowed:
+        raise ValueError('Select exactly two different elective subjects.')
+    return core + elective
+
+def o_save(c,lid,ids):
+    c.execute('DELETE FROM learner_subjects WHERE learner_id=?',(lid,))
+    c.executemany("INSERT INTO learner_subjects VALUES(?,?,'principal')",[(lid,sid) for sid in ids])
+
+def o_allowed(c,lid,sid):
+    rows = c.execute('SELECT subject_id FROM learner_subjects WHERE learner_id=?',(lid,)).fetchall()
+    return not rows or sid in {r[0] for r in rows}
+
+O_PANEL = """<div id="o-choice" style="margin-top:18px"><h3>O-Level subject selection</h3><p>Compulsory subjects are automatically selected. Choose exactly two electives.</p><h4>Compulsory subjects</h4><div class="grid" id="o-core"></div><h4>Elective subjects</h4><div class="grid" id="o-electives"></div><p id="o-count" class="muted"></p></div>
+<script>(function(){
+const panel=document.getElementById('o-choice'), form=panel.closest('form'), level=form.querySelector('[name=level]'), cls=form.querySelector('[name=class_name]');
+const catalog={{ o_subjects|tojson }}, saved=new Set({{ o_saved|tojson }}), core=document.getElementById('o-core'), electives=document.getElementById('o-electives');
+function update(){const enabled=level.value==='O-Level';panel.hidden=!enabled;core.replaceChildren();electives.replaceChildren();if(!enabled)return;
+const junior=['s1','s2','senior1','senior2'].includes(cls.value.toLowerCase().replace(/[^a-z0-9]/g,''));
+for(const s of catalog){const compulsory=!!s.group&&(junior||!['Physical Education','Entrepreneurship'].includes(s.group));const label=document.createElement('label');label.className='checkboxes';const box=document.createElement('input');box.type='checkbox';box.value=s.id;box.checked=compulsory||saved.has(s.id);box.disabled=compulsory;if(!compulsory){box.name='o_elective';box.addEventListener('change',()=>{if(box.checked&&electives.querySelectorAll('input:checked').length>2){box.checked=false;alert('Select only two elective subjects.');}if(box.checked)saved.add(s.id);else saved.delete(s.id);count();});}label.append(box,document.createTextNode(' '+s.name));(compulsory?core:electives).append(label);}count();}
+function count(){document.getElementById('o-count').textContent=electives.querySelectorAll('input:checked').length+' / 2 electives selected';}
+level.addEventListener('change',update);cls.addEventListener('change',update);form.addEventListener('submit',e=>{if(level.value==='O-Level'&&electives.querySelectorAll('input:checked').length!==2){e.preventDefault();alert('Select exactly two elective subjects.');}});update();})();</script>"""
+
 @app.route('/learners', methods=['GET', 'POST'])
 @login_required
 def learners():
@@ -502,38 +552,50 @@ def learners():
         else:
             vals = [f.get('level', 'O-Level'), f.get('class_name', 'S.1'), f.get('stream', ''), f.get('admission_no', ''), f.get('index_no', ''), first, f.get('last_name', ''), f.get('gender', ''), int(f.get('year') or date.today().year), f.get('combination', ''), f.get('guardian', ''), f.get('phone', '')]
             with db() as c:
-                c.execute('INSERT INTO learners(level,class_name,stream,admission_no,index_no,first_name,last_name,gender,year,combination,guardian,phone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', vals)
+                try: ids = o_choices(c, vals[1], f.getlist('o_elective')) if vals[0]=='O-Level' else None
+                except ValueError as e:
+                    flash(str(e)); return redirect(url_for('learners'))
+                cur = c.execute('INSERT INTO learners(level,class_name,stream,admission_no,index_no,first_name,last_name,gender,year,combination,guardian,phone) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', vals)
+                if ids is not None: o_save(c,cur.lastrowid,ids)
             flash('Learner registered successfully.')
         return redirect(url_for('learners'))
     with db() as c:
+        o_subjects = o_catalog(c)
         rows = c.execute('SELECT * FROM learners WHERE active=1 ORDER BY class_name,first_name,last_name').fetchall()
-    body = '''<h1>Learner register</h1><section class="panel"><h3>Register learner</h3><form method="post"><div class="grid"><div><label>First name *</label><input name="first_name" required></div><div><label>Last name</label><input name="last_name"></div><div><label>Level</label><select name="level"><option>O-Level</option><option>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option>{{x}}</option>{% endfor %}</select></div><div><label>Stream</label><select name="stream"><option value=""></option><option>Sciences</option><option>Arts</option></select></div><div><label>Gender</label><select name="gender"><option></option><option>Male</option><option>Female</option></select></div><div><label>Admission number</label><input name="admission_no"></div><div><label>Index number</label><input name="index_no"></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Combination</label><input name="combination"></div><div><label>Guardian</label><input name="guardian"></div><div><label>Phone</label><input name="phone"></div></div><div class="actions"><button>Save learner</button></div></form></section><section class="panel"><h3>Import learners (CSV)</h3><form method="post" action="{{url_for('import_learners')}}" enctype="multipart/form-data"><input type="file" name="file" accept=".csv,.xlsx,.xls" required><button>Import file</button></form><p class="muted small">Imports match admission number, index number, or learner name and update existing records without overwriting fields with blank cells.</p></section><section class="panel"><h3>Learners ({{rows|length}})</h3><form method="get" class="grid"><div><label>Search name / admission</label><input name="q" value="{{q}}"></div><div><label>Class</label><select name="class"><option value="">All</option>{% for x in academic_classes %}<option {{'selected' if x==cls else ''}}>{{x}}</option>{% endfor %}</select></div><div><label>Level</label><select name="level"><option value="">All</option><option {{'selected' if level=='O-Level' else ''}}>O-Level</option><option {{'selected' if level=='A-Level' else ''}}>A-Level</option></select></div><div style="align-self:end"><button>Filter</button></div></form><div class="tablewrap"><table><tr><th>Name</th><th>Level</th><th>Class</th><th>Admission</th><th>Combination</th><th></th></tr>{% for l in rows %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.combination or ''}}</td><td><a href="{{url_for('edit_learner',lid=l.id)}}">Edit</a> · {% if l.level=='A-Level' %}<a href="{{url_for('learner_subjects',lid=l.id)}}">Subjects</a> · {% endif %}<form class="inline" method="post" action="{{url_for('delete_learner',lid=l.id)}}" onsubmit="return confirm('Delete this learner?')"><button class="secondary">Delete</button></form></td></tr>{% else %}<tr><td colspan="6">No matching learners.</td></tr>{% endfor %}</table></div></section>'''
+    body = '''<h1>Learner register</h1><section class="panel"><h3>Register learner</h3><form method="post"><div class="grid"><div><label>First name *</label><input name="first_name" required></div><div><label>Last name</label><input name="last_name"></div><div><label>Level</label><select name="level"><option>O-Level</option><option>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option>{{x}}</option>{% endfor %}</select></div><div><label>Stream</label><select name="stream"><option value=""></option><option>Sciences</option><option>Arts</option></select></div><div><label>Gender</label><select name="gender"><option></option><option>Male</option><option>Female</option></select></div><div><label>Admission number</label><input name="admission_no"></div><div><label>Index number</label><input name="index_no"></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Combination</label><input name="combination"></div><div><label>Guardian</label><input name="guardian"></div><div><label>Phone</label><input name="phone"></div></div>''' + O_PANEL + '''<div class="actions"><button>Save learner</button></div></form></section><section class="panel"><h3>Import learners (CSV)</h3><form method="post" action="{{url_for('import_learners')}}" enctype="multipart/form-data"><input type="file" name="file" accept=".csv,.xlsx,.xls" required><button>Import file</button></form><p class="muted small">Imports match admission number, index number, or learner name and update existing records without overwriting fields with blank cells.</p></section><section class="panel"><h3>Learners ({{rows|length}})</h3><form method="get" class="grid"><div><label>Search name / admission</label><input name="q" value="{{q}}"></div><div><label>Class</label><select name="class"><option value="">All</option>{% for x in academic_classes %}<option {{'selected' if x==cls else ''}}>{{x}}</option>{% endfor %}</select></div><div><label>Level</label><select name="level"><option value="">All</option><option {{'selected' if level=='O-Level' else ''}}>O-Level</option><option {{'selected' if level=='A-Level' else ''}}>A-Level</option></select></div><div style="align-self:end"><button>Filter</button></div></form><div class="tablewrap"><table><tr><th>Name</th><th>Level</th><th>Class</th><th>Admission</th><th>Combination</th><th></th></tr>{% for l in rows %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.combination or ''}}</td><td><a href="{{url_for('edit_learner',lid=l.id)}}">Edit</a> · {% if l.level=='A-Level' %}<a href="{{url_for('learner_subjects',lid=l.id)}}">Subjects</a> · {% endif %}<form class="inline" method="post" action="{{url_for('delete_learner',lid=l.id)}}" onsubmit="return confirm('Delete this learner?')"><button class="secondary">Delete</button></form></td></tr>{% else %}<tr><td colspan="6">No matching learners.</td></tr>{% endfor %}</table></div></section>'''
     q = request.args.get('q', '').strip()
     cls = request.args.get('class', '')
     level = request.args.get('level', '')
     if q: rows = [r for r in rows if q.casefold() in (r['first_name'] + ' ' + r['last_name'] + ' ' + (r['admission_no'] or '')).casefold()]
     if cls: rows = [r for r in rows if r['class_name'] == cls]
     if level: rows = [r for r in rows if r['level'] == level]
-    return page('Learners', body, rows=rows, q=q, cls=cls, level=level, year=date.today().year, years=list(range(2026, 2051)))
+    return page('Learners', body, o_subjects=o_subjects, o_saved=[], rows=rows, q=q, cls=cls, level=level, year=date.today().year, years=list(range(2026, 2051)))
 
 @app.route('/learners/<int:lid>/edit', methods=['GET', 'POST'])
 @login_required
 def edit_learner(lid):
     with db() as c:
         r = c.execute('SELECT * FROM learners WHERE id=?', (lid,)).fetchone()
+        o_subjects=o_catalog(c)
+        o_saved=[x[0] for x in c.execute('SELECT subject_id FROM learner_subjects WHERE learner_id=?',(lid,))]
     if not r: abort(404)
     if request.method == 'POST':
         f = request.form
         with db() as c:
+            try: ids=o_choices(c,f['class_name'],f.getlist('o_elective')) if f['level']=='O-Level' else None
+            except ValueError as e:
+                flash(str(e)); return redirect(url_for('edit_learner',lid=lid))
             c.execute('UPDATE learners SET level=?,class_name=?,stream=?,admission_no=?,index_no=?,first_name=?,last_name=?,gender=?,year=?,combination=?,guardian=?,phone=? WHERE id=?', (f['level'], f['class_name'], f.get('stream', ''), f.get('admission_no', ''), f.get('index_no', ''), f['first_name'], f.get('last_name', ''), f.get('gender', ''), int(f.get('year') or date.today().year), f.get('combination', ''), f.get('guardian', ''), f.get('phone', ''), lid))
+            if ids is not None: o_save(c,lid,ids)
+            elif r['level'] != f['level']: c.execute('DELETE FROM learner_subjects WHERE learner_id=?',(lid,))
         flash('Learner updated.')
         return redirect(url_for('learners'))
-    body = '''<h1>Edit learner</h1><section class="panel"><form method="post"><div class="grid">{% for key,label in fields %}<div><label>{{label}}</label>{% if key=='level' %}<select name="level"><option {{'selected' if r.level=='O-Level'}}>O-Level</option><option {{'selected' if r.level=='A-Level'}}>A-Level</option></select>{% elif key=='class_name' %}<select name="class_name">{% for x in academic_classes %}<option {{'selected' if r.class_name==x}}>{{x}}</option>{% endfor %}</select>{% elif key=='stream' %}<select name="stream"><option value=""></option>{% for x in stream_options %}<option {{'selected' if (r.stream or '').casefold()==x.casefold()}}>{{x}}</option>{% endfor %}</select>{% elif key=='year' %}<select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if r.year==y}}>{{y}}</option>{% endfor %}</select>{% else %}<input name="{{key}}" value="{{r[key] or ''}}">{% endif %}</div>{% endfor %}</div><div class="actions"><button>Save changes</button><a class="btn secondary" href="{{url_for('learners')}}">Cancel</a></div></form></section>'''
+    body = '''<h1>Edit learner</h1><section class="panel"><form method="post"><div class="grid">{% for key,label in fields %}<div><label>{{label}}</label>{% if key=='level' %}<select name="level"><option {{'selected' if r.level=='O-Level'}}>O-Level</option><option {{'selected' if r.level=='A-Level'}}>A-Level</option></select>{% elif key=='class_name' %}<select name="class_name">{% for x in academic_classes %}<option {{'selected' if r.class_name==x}}>{{x}}</option>{% endfor %}</select>{% elif key=='stream' %}<select name="stream"><option value=""></option>{% for x in stream_options %}<option {{'selected' if (r.stream or '').casefold()==x.casefold()}}>{{x}}</option>{% endfor %}</select>{% elif key=='year' %}<select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if r.year==y}}>{{y}}</option>{% endfor %}</select>{% else %}<input name="{{key}}" value="{{r[key] or ''}}">{% endif %}</div>{% endfor %}</div>''' + O_PANEL + '''<div class="actions"><button>Save changes</button><a class="btn secondary" href="{{url_for('learners')}}">Cancel</a></div></form></section>'''
     fields = [('first_name', 'First name'), ('last_name', 'Last name'), ('level', 'Level'), ('class_name', 'Class'), ('stream', 'Stream'), ('admission_no', 'Admission number'), ('index_no', 'Index number'), ('gender', 'Gender'), ('year', 'Year'), ('combination', 'Combination'), ('guardian', 'Guardian'), ('phone', 'Phone')]
     stream_options = ['Sciences', 'Arts']
     if r['stream'] and r['stream'].casefold() not in {'sciences', 'science', 'arts'}:
         stream_options.append(r['stream'])
-    return page('Edit learner', body, r=r, fields=fields, stream_options=stream_options, years=list(range(2026, 2051)))
+    return page('Edit learner', body, o_subjects=o_subjects, o_saved=o_saved, r=r, fields=fields, stream_options=stream_options, years=list(range(2026, 2051)))
 
 @app.route('/learners/<int:lid>/delete', methods=['POST'])
 @login_required
@@ -591,6 +653,7 @@ def learner_subjects(lid):
     with db() as c:
         learner = c.execute('SELECT * FROM learners WHERE id=?', (lid,)).fetchone()
         if not learner: abort(404)
+        if learner['level']=='O-Level': return redirect(url_for('edit_learner',lid=lid))
         subs = c.execute("SELECT * FROM subjects WHERE level='A-Level' AND active=1 ORDER BY name").fetchall()
         saved = {r['subject_id']: r['subject_type'] for r in c.execute('SELECT * FROM learner_subjects WHERE learner_id=?', (lid,)).fetchall()}
     if request.method == 'POST':
@@ -713,6 +776,7 @@ def import_marks_excel():
                                 if not isfinite(mark) or not 0 <= mark <= 100: raise ValueError('Marks must be between 0 and 100.')
                                 vals.append(mark)
                             if all(v is None for v in vals): continue
+                            if level=='O-Level' and not o_allowed(c,lid,s['id']): raise ValueError('Learner does not offer this subject.')
                             key = (lid, s['id'])
                             if key in pending: raise ValueError('Duplicate learner and subject row.')
                             pending[key] = vals
@@ -748,9 +812,10 @@ def marks_import_template():
     ws.append(['LEARNER ID','LEARNER NAME','SUBJECT','PAPER 1','PAPER 2','PAPER 3'])
     with db() as c:
         learners = c.execute('SELECT id,first_name,last_name FROM learners WHERE active=1 AND level=? AND class_name=? AND year=? ORDER BY first_name,last_name',(level,cls,year)).fetchall()
-        subjects = c.execute('SELECT name FROM subjects WHERE active=1 AND level=? ORDER BY name',(level,)).fetchall()
+        subjects = c.execute('SELECT id,name FROM subjects WHERE active=1 AND level=? ORDER BY name',(level,)).fetchall()
         for l in learners:
             for s in subjects:
+                if level=='O-Level' and not o_allowed(c,l['id'],s['id']): continue
                 ws.append([l['id'],(l['first_name']+' '+(l['last_name'] or '')).strip(),s['name'],None,None,None])
     for cell in ws[1]: cell.font=Font(bold=True,color='FFFFFF'); cell.fill=PatternFill('solid',fgColor='112E50')
     for col,w in zip('ABCDEF',[16,34,32,14,14,14]): ws.column_dimensions[col].width=w
@@ -795,6 +860,7 @@ def marks():
                 (level, cls)
             ).fetchall()
             for learner in learners:
+                if level=='O-Level' and not o_allowed(c,learner['id'],selected['id']): continue
                 vals = []
                 for i in range(1, 4):
                     v = request.form.get(f"m_{learner['id']}_{i}", '').strip()
@@ -825,6 +891,7 @@ def marks():
             'SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?',
             (level, cls, year, term, assess)
         ).fetchone()
+        if level=='O-Level' and selected: ls=[l for l in ls if o_allowed(c,l['id'],selected['id'])]
         existing = {
             r['learner_id']: r
             for r in c.execute(
@@ -1499,6 +1566,11 @@ if not os.path.exists(DB_PATH) and os.path.exists(os.path.join(BASE_DIR, 'seesa_
 
 init_db()
 academic_init()
+with db() as c:
+    groups={o_group(r[0]) for r in c.execute("SELECT name FROM subjects WHERE level='O-Level'")}
+    for name in O_CORE:
+        if name not in groups:
+            c.execute("INSERT OR IGNORE INTO subjects(level,name,paper_count) VALUES('O-Level',?,1)",(name,))
 _ensure_badge_file()
 
 if __name__ == '__main__':
