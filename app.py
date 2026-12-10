@@ -128,18 +128,26 @@ def lin_init():
         for name, typ in [('ple_index_no','TEXT'), ('ple_year','INTEGER'), ('lin','TEXT')]:
             if name not in cols:
                 c.execute(f'ALTER TABLE learners ADD COLUMN {name} {typ}')
-        c.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_learners_lin ON learners(lin) WHERE lin IS NOT NULL')
-        c.execute('CREATE TABLE IF NOT EXISTS learner_identity (lin TEXT NOT NULL PRIMARY KEY, learner_id INTEGER NOT NULL UNIQUE REFERENCES learners(id) ON DELETE CASCADE)')
-        c.execute('INSERT OR IGNORE INTO learner_identity SELECT lin,id FROM learners WHERE lin IS NOT NULL')
-        c.execute("CREATE TRIGGER IF NOT EXISTS learner_lin_insert AFTER INSERT ON learners WHEN NEW.lin IS NOT NULL BEGIN INSERT INTO learner_identity(lin,learner_id) VALUES(NEW.lin,NEW.id); END")
-        c.execute("CREATE TRIGGER IF NOT EXISTS learner_lin_update AFTER UPDATE OF lin ON learners WHEN OLD.lin IS NOT NEW.lin BEGIN DELETE FROM learner_identity WHERE learner_id=NEW.id; INSERT INTO learner_identity(lin,learner_id) SELECT NEW.lin,NEW.id WHERE NEW.lin IS NOT NULL; END")
+        # LIN identifies the person; each academic year has an independent learner row.
+        c.execute('DROP TRIGGER IF EXISTS learner_lin_insert')
+        c.execute('DROP TRIGGER IF EXISTS learner_lin_update')
+        c.execute('DROP INDEX IF EXISTS idx_learners_lin')
+        c.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_learners_lin_year ON learners(lin, COALESCE(year,-1)) WHERE lin IS NOT NULL')
+        c.execute('DROP TABLE IF EXISTS learner_identity')
+        c.execute("""CREATE TABLE IF NOT EXISTS annual_promotion_log (
+            source_id INTEGER NOT NULL, source_year INTEGER NOT NULL,
+            target_year INTEGER NOT NULL, target_class TEXT NOT NULL,
+            result TEXT NOT NULL, target_id INTEGER NOT NULL, created_at TEXT NOT NULL,
+            PRIMARY KEY(source_id,source_year))""")
 
 
-def ple_identity(c, year, index, lid=None):
+def ple_identity(c, year, index, lid=None, academic_year=None):
     lin = make_lin(year,index)
-    other = c.execute('SELECT learner_id FROM learner_identity WHERE lin=?',(lin,)).fetchone()
+    if academic_year is None and lid is not None:
+        academic_year = c.execute('SELECT year FROM learners WHERE id=?',(lid,)).fetchone()[0]
+    other = c.execute('SELECT id FROM learners WHERE lin=? AND year IS ?',(lin,academic_year)).fetchone()
     if other and other[0] != lid:
-        raise ValueError('This LIN is already registered. Edit the existing learner instead.')
+        raise ValueError('This LIN is already registered in this academic year. Edit the existing learner instead.')
     return (str(index).strip(),int(str(year).strip()),lin)
 
 
@@ -229,7 +237,7 @@ def calculate_a_level_total(mid, end):
 def get_grade_comment(g): return {'A': 'Exceptional achievement', 'B': 'Outstanding performance', 'C': 'Satisfactory performance', 'D': 'Basic understanding', 'E': 'Elementary understanding', 'O': 'Ordinary achievement', 'F': 'Needs Improvement'}.get(str(g or '').upper())
 def get_grade_comment_subsidiary(g): return {'O': 'Exceptional achievement', 'F': 'Elementary understanding'}.get(str(g or '').upper())
 def get_class_teacher_comment(total, n):
-    if not n: return ''
+    if total is None or total == '' or not n or n <= 0: return ''
     a = total / n
     if a >= 4.5: return 'Exceptional performance. Keep up the excellent work.'
     if a >= 3.5: return 'Very good performance. Continue working hard to achieve even better results.'
@@ -237,7 +245,7 @@ def get_class_teacher_comment(total, n):
     if a >= 1.5: return 'Basic performance. More effort and consistent study are needed.'
     return 'Elementary performance. You need to work harder and seek guidance from your teachers.'
 def get_head_teacher_comment(total, n):
-    if not n: return ''
+    if total is None or total == '' or not n or n <= 0: return ''
     a = total / n
     if a >= 4.5: return 'Excellent achievement. Maintain your academic discipline and continue preparing diligently for the next level.'
     if a >= 3.5: return 'Very good achievement. Continue with consistent effort and focused preparation for higher academic goals.'
@@ -296,6 +304,83 @@ def grade_for(learner, subject, mark):
     for t, g, d, p in bands:
         if mark >= t: return g, d, p
     return ('', '', None)
+
+# Comment points are intentionally separate from the printed UACE total points.
+A_COMMENT_POINTS = {'A': 5, 'B': 4, 'C': 3, 'D': 2, 'E': 1, 'F': 0}
+
+
+def _a_comment_grade(learner, subject, paper_totals):
+    """Use the same grading path as the A-Level report, without altering marks."""
+    grade, _, _ = uneb_result(subject, paper_totals)
+    if not grade and paper_totals:
+        grade, _, _ = grade_for(learner, subject, sum(paper_totals) / len(paper_totals))
+    return str(grade or '').strip().upper()
+
+
+def _a_comment_focus(learner, rows):
+    """Return short, evidence-based paper targets, worst performance first."""
+    targets = []
+    for row in rows:
+        grade = str(row.get('grade') or '').strip().upper()
+        if not row.get('offered') or grade not in ('D', 'E', 'F'):
+            continue
+        details = row.get('details') or []
+        if not details:
+            continue
+        subject = row.get('grading_subject') or row['subject']
+        label = row['subject']
+        # A missing MID/END component is not evidence of weak academic ability.
+        incomplete = [i + 1 for i, (_, mid, end, total) in enumerate(details)
+                      if mid is None or end is None or total is None]
+        if incomplete:
+            papers = '/'.join(str(i) for i in incomplete)
+            targets.append((0, 0, label, f'{label} P{papers} (incomplete marks)', 'missing'))
+            continue
+        totals = [float(d[3]) for d in details]
+        worst = min(totals)
+        best = max(totals)
+        indices = [i for i, v in enumerate(totals) if v == worst]
+        rank = {'F': 0, 'E': 1, 'D': 2, 'C': 3, 'B': 4, 'A': 5, 'O': 1}
+        improved = list(totals)
+        for i in indices:
+            improved[i] = best
+        higher = (len(totals) > 1 and best > worst and
+                  rank.get(_a_comment_grade(learner, subject, improved), -1) > rank.get(grade, -1))
+        # If no better grade is demonstrated, identify weak scores without claiming causation.
+        papers = '/'.join(str(i + 1) for i in indices)
+        mark = f'{worst:.1f}'.rstrip('0').rstrip('.')
+        target = f'{label} P{papers} ({mark}%)'
+        targets.append((1 if higher else 2, worst, label, target, 'imbalance' if higher else 'weak'))
+    return sorted(targets, key=lambda t: t[:3])
+
+
+def a_level_auto_comments(learner, rows):
+    # The VBA modules define A-E only. Count graded principal subjects, treating
+    # a principal F as zero; do not mix subsidiary O/F with the A-E scale.
+    points = [A_COMMENT_POINTS[g] for r in rows
+              if r.get('offered') and r.get('subject_type') == 'principal'
+              and (g := str(r.get('grade') or '').strip().upper()) in A_COMMENT_POINTS]
+    if not points:
+        return '', ''
+    teacher = get_class_teacher_comment(sum(points), len(points))
+    head = get_head_teacher_comment(sum(points), len(points))
+    focus = _a_comment_focus(learner, rows)
+    if focus:
+        # Limit the additional text to the most urgent targets so it fits the fixed report boxes.
+        first = focus[0]
+        teacher += (' Complete ' if first[4] == 'missing' else ' Improve ') + first[3] + '.'
+        balanced = [t[3] for t in focus if t[4] == 'imbalance']
+        missing = [t[3] for t in focus if t[4] == 'missing']
+        weak = [t[3] for t in focus if t[4] == 'weak']
+        # The head teacher addresses grade-limiting imbalances first, then other needs.
+        if balanced:
+            head += ' Balance papers: ' + '; '.join(balanced[:2]) + '.'
+        elif missing:
+            head += ' Complete assessment records: ' + '; '.join(missing[:2]) + '.'
+        elif weak:
+            head += ' Prioritise revision in ' + '; '.join(weak[:2]) + '.'
+    return teacher, head
+
 
 def _filter_stream_subjects(subs, stream_order, selected_ids=None):
     by = {x['name'].strip().casefold(): x for x in subs}
@@ -382,7 +467,8 @@ def report_data(lid, year, term, assessment):
         l = c.execute('SELECT * FROM learners WHERE id=? AND active=1 AND year=?', (lid,year)).fetchone()
         if not l: return None
         subs = c.execute('SELECT * FROM subjects WHERE level=? AND active=1 ORDER BY name', (l['level'],)).fetchall()
-        chosen_rows = c.execute('SELECT subject_id FROM learner_subjects WHERE learner_id=?', (lid,)).fetchall()
+        chosen_rows = c.execute('SELECT subject_id,subject_type FROM learner_subjects WHERE learner_id=?', (lid,)).fetchall()
+        subject_types = {r['subject_id']: r['subject_type'] for r in chosen_rows}
         selected_ids = {r['subject_id'] for r in chosen_rows} if chosen_rows else None
         if l['level'] == 'A-Level':
             selected_ids = a_level_offered_subject_ids(l, subs, selected_ids or set())
@@ -446,17 +532,19 @@ def report_data(lid, year, term, assessment):
             if total is None:
                 d = 'Missed Assessment'
             initials = assigned_initials.get(s['id'], '')
-            rows.append({'subject': display_names.get(s['id'], s['name']), 'values': vals, 'total': total, 'grade': g, 'description': d, 'points': p, 'details': details, 'initials': initials})
+            row = {'subject': display_names.get(s['id'], s['name']), 'values': vals, 'total': total, 'grade': g, 'description': d, 'points': p, 'details': details, 'initials': initials}
+            if l['level'] == 'A-Level':
+                key = o_key(s['name'])
+                row.update(offered=True, grading_subject=s['name'], subject_type=subject_types.get(s['id'], 'subsidiary' if key in A_GP_KEYS | A_MATH_KEYS | A_ICT_KEYS else 'principal'))
+            rows.append(row)
         aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?', (l['level'], l['class_name'], year, term, assessment)).fetchone()
         comment = c.execute('SELECT * FROM comments WHERE learner_id=? AND assessment_id=?', (lid, aid['id'])).fetchone() if aid else None
         total_points = get_total_points(*(r['grade'] for r in rows))
-        pts_for_comment = [grade_point(r['grade']) for r in rows if r['grade'] and str(r['grade']).strip()]
         conduct = (comment['conduct'] or '') if comment else ''
         teacher = (comment['teacher_comment'] or comment['class_teacher'] or '') if comment else ''
         head = comment['head_comment'] if comment else ''
         if l['level'] == 'A-Level':
-            teacher = teacher or get_class_teacher_comment(total_points or 0, len(pts_for_comment))
-            head = head or get_head_teacher_comment(total_points or 0, len(pts_for_comment))
+            teacher, head = a_level_auto_comments(l, rows)
         extra = c.execute('SELECT project_work, fees_balance FROM o_report_details WHERE learner_id=? AND year=? AND term=? AND assessment=?',(lid,year,term,assessment)).fetchone()
         return l, rows, {'teacher_comment': teacher, 'head_comment': head, 'conduct': conduct_label(conduct), 'total_points': total_points, 'project_work': extra['project_work'] if extra else '', 'fees_balance': extra['fees_balance'] if extra else ''}
 
@@ -602,15 +690,15 @@ def selected_academic_year():
 
 @app.before_request
 def enforce_academic_year():
-    # Dashboard and the supplementary report filter can change the session academic year.
+    # Dashboard, supplementary report filter and report search can change the session academic year.
     # Never redirect a stale write or download to another year's data.
     if not session.get('logged_in') or request.endpoint == 'dashboard':
         return
     filters = {'learners', 'marks', 'reports', 'teachers', 'o_teacher_initials', 'import_marks_excel', 'o_report_extras'}
-    year_routes = filters | {'import_learners', 'edit_learner', 'learner_subjects', 'delete_learner', 'marks_import_template', 'report_preview', 'learner_pdf', 'class_pdf', 'export_marks', 'o_report_details'}
+    year_routes = filters | {'import_learners', 'edit_learner', 'learner_subjects', 'delete_learner', 'marks_import_template', 'report_preview', 'report_preview_data', 'learner_pdf', 'class_pdf', 'export_marks'}
     if request.endpoint not in year_routes:
         return
-    if request.endpoint == 'o_report_extras' and request.method == 'GET' and 'year' in request.args:
+    if request.endpoint in ('o_report_extras', 'reports') and request.method == 'GET' and 'year' in request.args:
         requested_year = request.args.get('year', type=int)
         if requested_year not in ACADEMIC_YEARS: abort(400, description='Select a valid academic year.')
         session['academic_year'] = requested_year
@@ -639,14 +727,14 @@ def academic_year_no_cache(response):
 
 def page(title, body, **ctx):
     ctx.setdefault('active_year', selected_academic_year())
-    if 'years' in ctx and request.endpoint not in ('dashboard','o_report_extras'):
+    if 'years' in ctx and request.endpoint not in ('dashboard','o_report_extras','reports','report_preview'):
         ctx['years'] = [selected_academic_year()]
     ctx.setdefault('academic_classes', classes_for_level(ctx.get('level') or (ctx['r']['level'] if 'r' in ctx and 'level' in ctx['r'].keys() else '')))
     ctx.setdefault('academic_sets', academic_options('set'))
     with db() as c:
         ctx.setdefault('academic_set_types', dict(c.execute('SELECT set_name,type_name FROM academic_set_types').fetchall()))
     content = render_template_string(body, **ctx)
-    if request.endpoint not in ('dashboard','o_report_extras'):
+    if request.endpoint not in ('dashboard','o_report_extras','reports','report_preview'):
         content = re.sub(r'<select\b([^>]*\bname=["\']year["\'][^>]*)>(.*?)</select>',
                          lambda m: '<select' + m.group(1) + ' style="background:#eef2f6" title="Change academic year on the dashboard">' + m.group(2) + '</select>',
                          content, flags=re.S)
@@ -1132,7 +1220,7 @@ def learners():
                     if vals[1] not in teacher_initials_classes(c,level,year): raise ValueError('Choose a class for the selected level.')
                     a_selection=a_choices(c,f.getlist('principal'),f.get('subsidiary')) if level=='A-Level' else None
                     if a_selection: vals[9],vals[2]=a_selection[3],a_selection[4]
-                    identity = ple_identity(c,f.get('ple_year'),f.get('ple_index_no')) if vals[0]=='O-Level' else (None,None,None)
+                    identity = ple_identity(c,f.get('ple_year'),f.get('ple_index_no'),academic_year=year) if vals[0]=='O-Level' else (None,None,None)
                     if vals[0]=='O-Level': vals[4]=identity[0]
                     cur = c.execute('INSERT INTO learners(level,class_name,stream,admission_no,index_no,first_name,last_name,gender,year,combination,guardian,phone,ple_index_no,ple_year,lin) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (*vals,*identity))
                 except (ValueError,sqlite3.IntegrityError) as e:
@@ -1255,15 +1343,15 @@ def import_learners():
                     raise ValueError('LIN does not match PLE year and index.')
                 lookup = generated or supplied
                 if lookup:
-                    found = c.execute('SELECT l.* FROM learner_identity i JOIN learners l ON l.id=i.learner_id WHERE i.lin=?',(lookup,)).fetchone()
+                    found = c.execute('SELECT * FROM learners WHERE lin=? AND year=?',(lookup,selected_year)).fetchone()
                     if found and (' '.join((found['first_name']+' '+(found['last_name'] or '')).casefold().split()) != ' '.join((row['first_name']+' '+row.get('last_name','')).casefold().split())):
                         raise ValueError('LIN and registered learner name do not match.')
                 if not found:
                     candidates = []
                     if row.get('admission_no'):
-                        candidates = c.execute('SELECT * FROM learners WHERE admission_no=? AND level=?',(row['admission_no'],level)).fetchall()
+                        candidates = c.execute('SELECT * FROM learners WHERE admission_no=? AND level=? AND year=?',(row['admission_no'],level,selected_year)).fetchall()
                     if not candidates and level=='A-Level' and row.get('index_no'):
-                        candidates = c.execute('SELECT * FROM learners WHERE index_no=? AND level=?',(row['index_no'],level)).fetchall()
+                        candidates = c.execute('SELECT * FROM learners WHERE index_no=? AND level=? AND year=?',(row['index_no'],level,selected_year)).fetchall()
                     if not candidates:
                         candidates = c.execute('SELECT * FROM learners WHERE level=? AND class_name=? AND year=? AND lower(trim(first_name || \' \' || coalesce(last_name,\'\')))=lower(?)',(level,cls,selected_year,(' '.join((row['first_name']+' '+row.get('last_name','')).split())))).fetchall()
                     if len(candidates)>1: raise ValueError('Ambiguous learner; supply the correct LIN or admission number.')
@@ -1283,7 +1371,7 @@ def import_learners():
                     if k=='combination' and level=='O-Level': continue
                     if row.get(k): vals[k] = int(float(row[k])) if k == 'year' else row[k].upper() if k in ('first_name','last_name','guardian','combination') else row[k]
                 if generated:
-                    identity = ple_identity(c,py,index,found['id'] if found else None)
+                    identity = ple_identity(c,py,index,found['id'] if found else None,academic_year=selected_year)
                     vals.update(zip(('ple_index_no','ple_year','lin'),identity))
                     if level=='O-Level': vals['index_no']=identity[0]
                 if found:
@@ -1459,6 +1547,8 @@ def import_marks_excel():
                                 key=(lid,sid,aid,paper)
                                 if value=='ABS': c.execute('INSERT OR IGNORE INTO o_exam_absences VALUES(?,?,?,?)',key)
                                 else: c.execute('DELETE FROM o_exam_absences WHERE learner_id=? AND subject_id=? AND assessment_id=? AND paper=?',key)
+                if level=='O-Level':
+                    for notice in sync_annual_promotions(cls,int(year),term,'END OF TERM'): flash(notice)
                 flash(f'Import successful: {len(pending)} learner-subject records saved.')
                 return redirect(url_for('import_marks_excel', level=level,class_name=cls,year=year,term=term,assessment=assess))
             finally:
@@ -1580,6 +1670,8 @@ def marks():
                                 else:
                                     c.execute('DELETE FROM o_exam_absences WHERE learner_id=? AND subject_id=? AND assessment_id=? AND paper=?',key)
                         c.execute('INSERT INTO marks(learner_id,subject_id,assessment_id,'+','.join(cols)+') VALUES('+','.join('?' for _ in range(3+len(cols)))+') ON CONFLICT(learner_id,subject_id,assessment_id) DO UPDATE SET '+','.join(k+'=excluded.'+k for k in cols), (lid,selected['id'],aid,*vals))
+            if level=='O-Level' and pending:
+                for notice in sync_annual_promotions(cls,year,term,'END OF TERM'): flash(notice)
             flash(f'Marks saved successfully for {len(pending)} learner(s).' if pending else 'No marks were submitted.')
         except (ValueError, TypeError, OverflowError) as e:
             flash(str(e))
@@ -1666,15 +1758,89 @@ def marks():
         existing=existing, absences=absences
     )
 
+def report_stream(value):
+    key = str(value or '').strip().casefold()
+    return 'Science' if key in ('science', 'sciences') else 'Arts' if key == 'arts' else ''
+
+
+def report_roster(level, cls, year, stream=''):
+    with db() as c:
+        rows = c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND year=? ORDER BY first_name COLLATE NOCASE,last_name COLLATE NOCASE,id', (level, cls, year)).fetchall()
+    return [l for l in rows if not stream or report_stream(l['stream']) == stream]
+
+
+def report_filename_part(value):
+    # Preserve readable spaces but remove characters invalid in Windows filenames.
+    value = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]', ' ', str(value or ''))
+    return ' '.join(value.split()).strip(' .')
+
+
+def report_file_title(cls, year, term, assessment, level, stream='', learner=None):
+    assessment = 'END OF TERM' if level == 'A-Level' else assessment
+    label = report_filename_part(assessment).title()
+    label = re.sub(r'\bOf\b', 'of', label)
+    term_no = re.sub(r'^TERM\s*', '', str(term).strip(), flags=re.I)
+    match = re.fullmatch(r'S\.?\s*(\d+)', str(cls).strip(), re.I)
+    class_label = 'S. ' + match.group(1) if match else report_filename_part(cls)
+    stream_label = report_stream(stream) if level == 'A-Level' else ''
+    title = ' '.join(x for x in (label, report_filename_part(term_no), class_label, stream_label, str(year)) if x)
+    if learner is not None:
+        name = report_filename_part((learner['first_name'] or '') + ' ' + (learner['last_name'] or '')).upper()
+        return f'{name or "LEARNER"} {title} Report.pdf'
+    return f'{title} Reports.pdf'
+
+
+REPORT_SEARCH_BODY = r'''<h1>{{'Report preview' if initial_lid else 'Report cards'}}</h1>
+<style>.preview-sheet{display:block;width:100%;height:auto;background:white;max-width:900px;margin:12px auto 24px;border:1px solid #d6dce3;box-shadow:0 2px 8px #0001}.preview-pages{overflow:auto}.preview-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.preview-sheet.zoomed{width:140%;max-width:none}#report-search-status{margin:8px 0}#report-preview-panel[hidden],#report-table tr[hidden]{display:none!important}@media print{.report-controls,.report-list,.preview-toolbar,h1{display:none!important}.preview-sheet{width:100%;max-width:none;margin:0;border:0;box-shadow:none;break-after:page}.preview-sheet:last-child{break-after:auto}}</style>
+<section class="panel report-controls"><form method="get" action="{{url_for('reports')}}" id="report-filter" class="grid">
+<div><label>Academic year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div>
+<div><label>Level</label><select name="level"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div>
+<div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div>
+{% if level=='A-Level' %}<div><label>Stream</label><select name="stream"><option value="">All streams</option>{% for x in ['Science','Arts'] %}<option {{'selected' if stream==x}}>{{x}}</option>{% endfor %}</select></div>{% endif %}
+<div><label>Term</label><select name="term">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div>
+{% if level=='O-Level' %}<div><label>Assessment</label><select name="assessment">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}</select></div>{% else %}<input type="hidden" name="assessment" value="END OF TERM">{% endif %}
+<div style="grid-column:1/-1"><label for="report-name">Search learner by name</label><input type="search" id="report-name" name="q" value="{{q}}" placeholder="TYPE LEARNER’S NAME" autocomplete="off"><p id="report-search-status" class="muted" role="status">Start typing to preview a matching report automatically.</p></div>
+</form><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess,stream=stream)}}">Download class reports (PDF)</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a><a class="btn secondary" href="{{url_for('teachers',level=level,class_name=cls,year=year)}}">Teacher initials</a>{% if level=='O-Level' %}<a class="btn secondary" href="{{url_for('o_report_extras',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Conduct / Fees / Project Work</a>{% endif %}</div><small class="muted">Bulk download includes all learners in the selected class{% if stream %} and stream{% endif %}, regardless of the name search.</small></section>
+<section class="panel" id="report-preview-panel" hidden><h3 id="report-preview-name"></h3><div class="actions preview-toolbar"><a class="btn secondary" href="{{url_for('reports',level=level,class_name=cls,year=year,term=term,assessment=assess,stream=stream)}}">Back to reports</a><a class="btn" id="report-preview-download" hidden>Download PDF</a><button type="button" class="secondary" id="report-zoom">Zoom in / out</button></div><p id="report-preview-status" role="status" class="muted"></p><div class="preview-pages" id="report-preview-pages"></div></section>
+<section class="panel report-list"><div class="tablewrap"><table id="report-table"><thead><tr><th>Learner</th><th>Admission</th><th>LIN</th><th>Level</th><th>Class</th>{% if level=='A-Level' %}<th>Stream</th>{% else %}<th>RESULT</th>{% if term=='TERM 3' and assess=='END OF TERM' %}<th>PROMOTIONAL STATUS</th>{% endif %}{% endif %}<th>Report</th></tr></thead><tbody>{% for l in ls %}<tr data-lid="{{l.id}}"><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.lin or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td>{% if level=='O-Level' %}<td>{{results.get(l.id,'')}}</td>{% if term=='TERM 3' and assess=='END OF TERM' %}<td>{{promotion_status(cls,results.get(l.id)) or ''}}</td>{% endif %}{% else %}<td>{{l.stream or ''}}</td>{% endif %}<td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a data-preview="{{l.id}}" href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a></td></tr>{% endfor %}</tbody></table></div><p id="report-empty" class="muted" hidden>No matching learners.</p></section>
+<script type="application/json" id="report-roster">{{search_roster|tojson}}</script>
+<script>(function(){
+ const form=document.getElementById('report-filter'), input=document.getElementById('report-name'), roster=JSON.parse(document.getElementById('report-roster').textContent), initial={{initial_lid|tojson}};
+ const panel=document.getElementById('report-preview-panel'), pages=document.getElementById('report-preview-pages'), status=document.getElementById('report-preview-status'), heading=document.getElementById('report-preview-name'), download=document.getElementById('report-preview-download'), searchStatus=document.getElementById('report-search-status'), empty=document.getElementById('report-empty');
+ const rows=new Map(Array.from(document.querySelectorAll('#report-table [data-lid]'), r=>[Number(r.dataset.lid),r]));
+ const normalize=s=>String(s||'').toUpperCase().trim().replace(/\s+/g,' ');
+ let timer, current=null, controller=null, serial=0;
+ function cancel(){if(controller)controller.abort();controller=null;serial++;}
+ function clearPreview(){cancel();current=null;panel.hidden=true;pages.replaceChildren();download.hidden=true;download.removeAttribute('href');}
+ async function show(l){if(!l)return; if(current===l.id&&!panel.hidden)return;cancel();const token=serial;controller=new AbortController();current=l.id;panel.hidden=false;heading.textContent=l.name;pages.replaceChildren();download.hidden=false;download.href=l.download;status.textContent='Loading report preview…';
+ try{const r=await fetch(l.preview,{credentials:'same-origin',cache:'no-store',signal:controller.signal});if(!r.ok)throw Error('Preview unavailable');const j=await r.json();if(token!==serial)return;for(const [i,b64] of j.images.entries()){const img=document.createElement('img');img.className='preview-sheet';img.alt='Report page '+(i+1);img.src='data:image/png;base64,'+b64;img.decoding='async';pages.append(img);}status.textContent='';}catch(e){if(token!==serial||e.name==='AbortError')return;current=null;status.textContent='Unable to load preview. You can download the PDF or select the learner again.';}}
+ function find(){const q=normalize(input.value), tokens=q.split(' ').filter(Boolean);const matches=roster.filter(l=>tokens.every(t=>normalize(l.name).includes(t)));const exact=matches.filter(l=>normalize(l.name)===q);const ids=new Set(matches.map(l=>l.id));for(const [id,row] of rows)row.hidden=!ids.has(id);empty.hidden=matches.length>0;searchStatus.textContent=q?(matches.length===0?'No matching learners.':matches.length===1?'1 matching learner.':matches.length+' matching learners — showing the best match; select another below if needed.'):(roster.length+' learner(s) in the selected class and stream. Type a name to preview.');return {q,matches,best:exact[0]||matches[0]};}
+ function search(){clearTimeout(timer);const m=find();if(!m.q||!m.best){clearPreview();return;}if(current!==m.best.id)clearPreview();timer=setTimeout(()=>show(m.best),250);}
+ input.addEventListener('input',search);form.addEventListener('submit',e=>{e.preventDefault();search();});form.addEventListener('change',e=>{if(e.target===input)return;clearTimeout(timer);cancel();if(e.target.name==='level'){if(form.elements.stream)form.elements.stream.value='';if(form.elements.assessment)form.elements.assessment.value='END OF TERM';}HTMLFormElement.prototype.submit.call(form);});
+ document.getElementById('report-table').addEventListener('click',e=>{const a=e.target.closest('[data-preview]');if(!a||e.ctrlKey||e.metaKey||e.shiftKey)return;e.preventDefault();clearTimeout(timer);const l=roster.find(x=>x.id===Number(a.dataset.preview));if(l){show(l);panel.scrollIntoView({block:'start',behavior:'smooth'});}});
+ document.getElementById('report-zoom').addEventListener('click',()=>pages.querySelectorAll('.preview-sheet').forEach(i=>i.classList.toggle('zoomed')));
+ if(initial){find();const l=roster.find(x=>x.id===initial);if(l)show(l);}else search();
+})();</script>'''
+
+
+def render_report_search(level, cls, year, term, assess, stream='', initial_lid=None):
+    stream = report_stream(stream) if level=='A-Level' else ''
+    assess = 'END OF TERM' if level=='A-Level' else assess
+    if level=='O-Level':
+        for notice in sync_annual_promotions(cls,year,term,assess): flash(notice)
+    ls = report_roster(level, cls, year, stream)
+    results = (_o_report_data(ls[0]['id'],year,term,assess,results_only=True) or {}) if level=='O-Level' and ls else {}
+    search_roster = [dict(id=l['id'], name=' '.join(((l['first_name'] or '')+' '+(l['last_name'] or '')).split()), preview=url_for('report_preview_data',lid=l['id'],year=year,term=term,assessment=assess), download=url_for('learner_pdf',lid=l['id'],year=year,term=term,assessment=assess)) for l in ls]
+    return page('Report preview' if initial_lid else 'Report Cards', REPORT_SEARCH_BODY, level=level, cls=cls, year=year, years=list(ACADEMIC_YEARS), term=term, assess=assess, stream=stream, ls=ls, results=results, promotion_status=promotion_status, search_roster=search_roster, initial_lid=initial_lid, q=request.args.get('q','')[:200])
+
+
 @app.route('/reports')
 @login_required
 def reports():
-    level = request.args.get('level', 'O-Level'); cls = selected_class(level, request.args.get('class_name')); year = int(request.args.get('year') or selected_academic_year()); term = request.args.get('term', 'TERM 1'); assess = request.args.get('assessment', 'END OF TERM')
-    with db() as c:
-        ls = c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND year=? ORDER BY first_name,last_name', (level, cls, year)).fetchall()
-    results = _o_report_data(ls[0]['id'],year,term,assess,results_only=True) if level=='O-Level' and ls else {}
-    body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}</select></div><div style="align-self:end"><span data-auto="load"></span></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a><a class="btn secondary" href="{{url_for('teachers',level=level,class_name=cls,year=year)}}">Teacher initials</a>{% if level=='O-Level' %}<a class="btn secondary" href="{{url_for('o_report_extras',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Conduct / Fees / Project Work</a>{% endif %}</div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>LIN</th><th>Level</th><th>Class</th>{% if level=='O-Level' %}<th>RESULT</th>{% endif %}<th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.lin or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td>{% if level=='O-Level' %}<td>{{results.get(l.id,'')}}</td>{% endif %}<td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a>{% if l.level=="O-Level" %} · <a href="{{url_for('o_report_details',lid=l.id,year=year,term=term,assessment=assess)}}">Edit report details</a>{% endif %}</td></tr>{% endfor %}</table></div></section>'''
-    return page('Report Cards', body, level=level, cls=cls, year=year, years=list(range(2026, 2051)), term=term, assess=assess, ls=ls, results=results)
+    level = request.args.get('level', 'O-Level')
+    cls = selected_class(level, request.args.get('class_name'))
+    year = selected_academic_year()
+    return render_report_search(level, cls, year, request.args.get('term','TERM 1'), request.args.get('assessment','END OF TERM'), request.args.get('stream',''))
 
 def school_address_lines():
     postal = (setting('school_postal_address') or '').strip()
@@ -1953,6 +2119,49 @@ def o_report_init():
         c.execute('CREATE TABLE IF NOT EXISTS o_report_details (learner_id INTEGER NOT NULL REFERENCES learners(id) ON DELETE CASCADE, year INTEGER NOT NULL, term TEXT NOT NULL, assessment TEXT NOT NULL, result TEXT DEFAULT "", project_work TEXT DEFAULT "", fees_balance TEXT DEFAULT "", PRIMARY KEY(learner_id,year,term,assessment))')
         c.execute('CREATE TABLE IF NOT EXISTS o_report_initials (subject_id INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE, class_name TEXT NOT NULL, year INTEGER NOT NULL, term TEXT NOT NULL, initials TEXT NOT NULL, PRIMARY KEY(subject_id,class_name,year,term))')
 
+def o_class_teacher_comment(total_identifier, gender="the learner"):
+    """Python equivalent of modClassTeacherComment.bas: GetCompetencyDescription."""
+    if total_identifier is None or total_identifier == "":
+        return ""
+    score = float(total_identifier)
+    if score >= 90:
+        return 'Achieved most or all competencies in the subjects exceptionally well. The learner is outstanding in most or all areas of the subjects.'
+    if score >= 80:
+        return 'Achieved most or all competencies exceedingly well. The learner is excellent in most or all areas of all subjects.'
+    if score >= 70:
+        return 'Achieved most but not all competencies well. The learner is very good in a number of areas in all subjects.'
+    if score >= 60:
+        return 'Achieved a good number of competencies in all subjects.'
+    if score >= 50:
+        return 'Achieved a basic number of competencies in all subjects.'
+    if score >= 40:
+        return 'Achieved the bare minimum number of competencies in the subjects, just enough to exhibit the required knowledge and skills.'
+    if score >= 30:
+        return 'Achieved a number of competencies but not enough to make ' + gender + ' competent across all subjects.'
+    return 'Achieved very few or no competencies.'
+
+def o_head_teacher_comment(total_identifier, gender="the learner"):
+    """Python equivalent of modHeadTeacherComment.bas: GetHeadTeacherComment."""
+    if total_identifier is None or total_identifier == "":
+        return ""
+    score = float(total_identifier)
+    if score >= 90:
+        return 'Excellent performance. Keep up the outstanding commitment, maintain humility, and continue serving as a positive example to others.'
+    if score >= 80:
+        return 'Very impressive performance. Continue working hard and strive to maintain this excellent standard in all your undertakings.'
+    if score >= 70:
+        return 'Very good performance. Remain focused, consistent, and aim even higher in the coming term.'
+    if score >= 60:
+        return 'Good progress has been demonstrated. Continue putting in consistent effort to achieve even better results.'
+    if score >= 45:
+        return 'Fair performance. Greater commitment, regular practice, and determination will lead to improved achievement.'
+    if score >= 36:
+        return 'There is potential for improvement. ' + 'Work harder, seek guidance where necessary, and remain committed to your studies.'
+    if score >= 30:
+        return 'Performance is below expectation. ' + 'More effort, discipline, and regular attendance are required to achieve better outcomes.'
+    return 'Performance is unsatisfactory. ' + 'A renewed commitment to learning, discipline, and consistent hard work is strongly encouraged.'
+
+
 def o_report_grade(mark):
     if mark is None: return '', ''
     # O-Level percentage bands; a recorded zero remains E and missing marks remain blank.
@@ -1991,6 +2200,80 @@ def o_overall_result(ids, required, byid, scores, absences, lid, assessment, cla
     grades = [o_report_grade(values(lid,sid)[2])[0] for sid in ids]
     if any(g not in ('A','B','C','D','E') for g in grades): return '4'
     return '1' if any(g in ('A','B','C','D') for g in grades) else '3'
+
+
+def promotion_status(class_name, result):
+    """Port of modPerformanceStatus.bas; applies only to S.1–S.4."""
+    number = {'s1':1,'s2':2,'s3':3,'s4':4}.get(o_key(class_name))
+    if number is None or result is None or not str(result).strip():
+        return None
+    try:
+        value = float(result)
+    except (TypeError, ValueError, OverflowError):
+        return 'INVALID RESULT'
+    if value in (1,2): return f'PROMOTED TO S. {number+1}'
+    if value == 3: return f'PROMOTED TO S. {number+1} ON PROBATION'
+    if value == 4: return f'ADVISED TO REPEAT S. {number}'
+    return 'INVALID RESULT'
+
+
+def promotion_period(term, assessment):
+    return str(term).strip().upper() == 'TERM 3' and str(assessment).strip().upper() == 'END OF TERM'
+
+
+def sync_annual_promotions(cls, year, term, assessment):
+    """Create next-year registrations once, without moving or copying assessment records.
+    The audit log is only for idempotence; there are no cascading links between years.
+    A later mark correction never deletes or modifies an existing next-year registration.
+    """
+    if not promotion_period(term,assessment) or cls not in ('S.1','S.2','S.3','S.4') or int(year)+1 not in ACADEMIC_YEARS:
+        return []
+    year=int(year); next_year=year+1; target='S.'+str(int(cls[-1])+1)
+    next_level='A-Level' if target=='S.5' else 'O-Level'
+    notices=[]
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        roster=c.execute("SELECT * FROM learners WHERE year=? AND level='O-Level' AND class_name=? AND active=1 ORDER BY id",(year,cls)).fetchall()
+        if not roster: return notices
+        results=_o_report_data(roster[0]['id'],year,'TERM 3','END OF TERM',results_only=True) or {}
+        for l in roster:
+            lid=l['id']; result=str(results.get(lid,'')); name=(l['first_name']+' '+(l['last_name'] or '')).strip()
+            prior=c.execute('SELECT * FROM annual_promotion_log WHERE source_id=? AND source_year=?',(lid,year)).fetchone()
+            if prior:
+                if result=='4': notices.append(name+': result now advises repetition; review the already-created next-year registration manually.')
+                continue
+            if result not in ('1','2','3'): continue
+            # A registration already made independently must not be changed or duplicated.
+            if l['lin']:
+                existing=c.execute('SELECT * FROM learners WHERE lin=? AND year=?',(l['lin'],next_year)).fetchone()
+            else:
+                existing=c.execute("SELECT * FROM learners WHERE year=? AND upper(trim(first_name||' '||coalesce(last_name,'')))=upper(?) ORDER BY id LIMIT 1",(next_year,name)).fetchone()
+            if existing:
+                if not l['lin'] or existing['class_name']!=target or existing['level']!=next_level or not existing['active']:
+                    notices.append(name+': existing next-year registration needs review; no duplicate was created.')
+                    continue
+                new_id=existing['id']
+            else:
+                new_id=c.execute("""INSERT INTO learners(level,class_name,stream,admission_no,index_no,first_name,last_name,gender,year,combination,guardian,phone,active,ple_index_no,ple_year,lin)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)""", (next_level,target,l['stream'] if next_level=='O-Level' else '',l['admission_no'],l['index_no'] if next_level=='O-Level' else '',l['first_name'],l['last_name'],l['gender'],next_year,'',l['guardian'],l['phone'],l['ple_index_no'],l['ple_year'],l['lin'])).lastrowid
+                if next_level=='O-Level':
+                    # Rebuild target compulsory subjects and retain only the previous electives.
+                    previous_required=set(O_CORE if o_junior(cls) else list(O_CORE)[:7])
+                    target_required=set(O_CORE if o_junior(target) else list(O_CORE)[:7])
+                    catalogue=o_catalog(c)
+                    source_ids={r[0] for r in c.execute('SELECT subject_id FROM learner_subjects WHERE learner_id=?',(lid,))}
+                    if not source_ids:
+                        source_ids={r[0] for r in c.execute("SELECT DISTINCT m.subject_id FROM marks m JOIN assessments a ON a.id=m.assessment_id WHERE m.learner_id=? AND a.year=? AND a.term='TERM 3' AND a.assessment IN ('MID TERM','END OF TERM')",(lid,year))}
+                    core=[]
+                    for group in target_required:
+                        candidates=[r['id'] for r in catalogue if r['group']==group]
+                        if len(candidates)==1: core.extend(candidates)
+                    electives=[r['id'] for r in catalogue if r['id'] in source_ids and r['group'] not in previous_required and r['group'] not in target_required]
+                    o_save(c,new_id,core+(electives if len(electives)<=2 else []))
+                    if len(core)!=len(target_required) or len(electives)!=2:
+                        notices.append(name+': review next-year subject selection.')
+            c.execute('INSERT INTO annual_promotion_log VALUES(?,?,?,?,?,?,?)',(lid,year,next_year,target,result,new_id,datetime.now().isoformat(timespec='seconds')))
+    return notices
 
 
 def _o_report_data(lid, year, term, assessment, results_only=False):
@@ -2058,7 +2341,7 @@ def _o_report_data(lid, year, term, assessment, results_only=False):
         elif total is None: desc=''
         output.append((code,name,mid,end,total,grade,desc,initials.get(sid,'')))
     _,overall=o_report_grade(avg)
-    return l,output,dict(average=avg,position=pos,count=len(roster),overall=overall+' Performance' if overall else '',teacher_comment=comment['teacher_comment'] or comment['class_teacher'] or '' if comment else '',head_comment=comment['head_comment'] or comment['head_teacher'] or '' if comment else '',conduct=comment['conduct'] or '' if comment else '',result=result(lid),project_work=meta['project_work'] if meta else '',fees_balance=meta['fees_balance'] if meta else '')
+    return l,output,dict(average=avg,position=pos,count=len(roster),overall=overall+' Performance' if overall else '',teacher_comment=o_class_teacher_comment(avg),head_comment=o_head_teacher_comment(avg),conduct=comment['conduct'] or '' if comment else '',result=result(lid),project_work=meta['project_work'] if meta else '',fees_balance=meta['fees_balance'] if meta else '')
 
 def o_report_position_total(class_name, actual_count):
     # Fixed report denominators; actual class ranking and database counts are unchanged.
@@ -2110,7 +2393,9 @@ def _make_o_level_pdf(l, rows, meta, year, term, assessment):
     p=meta['position']; suffix='th' if p is None or 11<=p%100<=13 else {1:'st',2:'nd',3:'rd'}.get(p%10,'th')
     display_count = o_report_position_total(l['class_name'], meta['count'])
     txt('Position: '+(f'{p}{suffix} Out Of {display_count}' if p else '—'),922,308,21,'Times-Bold','right',300)
-    xs=[95,295,363,430,493,557,842,927]; top=319; hh=39; bottom=841; rh=(bottom-top-hh)/max(1,len(rows))
+    status=promotion_status(l['class_name'],meta['result']) if promotion_period(term,assessment) else None
+    offset=30 if status else 0
+    xs=[95,295,363,430,493,557,842,927]; top=319; hh=39; bottom=841-offset; rh=(bottom-top-hh)/max(1,len(rows))
     shade(xs[0],top,xs[-1]-xs[0],hh)
     for i,s in enumerate(['SUBJECT','MID\n(X/20)','END\n(X/80)','TOTAL\n(X/100)','GRADE','DESCRIPTOR','TEACHER\nINITIALS']): para(s,xs[i]+5,top,xs[i+1]-xs[i]-10,hh,13 if i==4 else 15,'Times-Bold' if i in (0,5) else 'Helvetica-Bold',i!=0)
     for x in xs:line(x,top,x,bottom)
@@ -2121,15 +2406,20 @@ def _make_o_level_pdf(l, rows, meta, year, term, assessment):
         for i,s in enumerate([(code+' '+name).strip(),fmt(mid),fmt(end),fmt(total),grade,desc,initials]):
             para(s,xs[i]+5,y,xs[i+1]-xs[i]-10,rh,min(19,rh*.78),'Helvetica-Bold' if i in (3,4) else 'Times-Roman' if i==5 else 'Helvetica',i!=0)
         line(xs[0],y+rh,xs[-1],y+rh)
-    shade(95,841,832,65)
-    for y in (841,873,906):line(95,y,927,y)
-    for x in (95,493,927):line(x,841,x,906)
-    line(430,841,430,873)
-    txt('Average Total Mark',262,863,22,'Times-Bold','center',320);txt('' if meta['average'] is None else f"{meta['average']:.2f}",461,864,19,'Helvetica-Bold','center',59)
-    txt('Result  '+str(meta['result'] or ''),500,863,21,'Times-Bold',maxw=170);txt('Project Work  '+str(meta['project_work'] or ''),681,863,20,'Times-Bold',maxw=239)
-    txt('Overall Descriptor',294,895,22,'Times-Bold','center');txt(meta['overall'],499,896,19,'Helvetica-Bold',maxw=420)
+    shade(95,841-offset,832,65+offset)
+    for y in (841,873,906):line(95,y-offset,927,y-offset)
+    for x in (95,493,927):line(x,841-offset,x,906-offset)
+    line(430,841-offset,430,873-offset)
+    txt('Average Total Mark',262,863-offset,22,'Times-Bold','center',320);txt('' if meta['average'] is None else f"{meta['average']:.2f}",461,864-offset,19,'Helvetica-Bold','center',59)
+    txt('Result  '+str(meta['result'] or ''),500,863-offset,21,'Times-Bold',maxw=170);txt('Project Work  '+str(meta['project_work'] or ''),681,863-offset,20,'Times-Bold',maxw=239)
+    txt('Overall Descriptor',294,895-offset,22,'Times-Bold','center');txt(meta['overall'],499,896-offset,19,'Helvetica-Bold',maxw=420)
+    if status:
+        line(95,906,927,906)
+        for x in (95,927): line(x,906-offset,x,906)
+        txt('PROMOTIONAL STATUS: '+status,511,899,20,'Times-Bold','center',812)
     txt("Class Teacher's Remarks:",98,925,20,'Times-Bold');txt("Head Teacher's Remarks:",564,925,20,'Times-Bold')
-    for x,w,n in [(96,420,3),(565,346,6)]:
+    for x,w,n,remark in [(96,420,3,meta['teacher_comment']),(565,346,6,meta['head_comment'])]:
+        if remark: continue
         c.setDash(1,4)
         for j in range(n):line(x,950+j*22,x+w,950+j*22,.6)
         c.setDash()
@@ -2149,23 +2439,6 @@ def _make_o_level_pdf(l, rows, meta, year, term, assessment):
         for i,s in enumerate(row):para(s,gx[i]+7,gy[j],gx[i+1]-gx[i]-14,gy[j+1]-gy[j],14 if i==3 else 15,'Times-Bold' if j==0 or i in (1,2) else 'Times-Roman',i==1)
     now=datetime.now(ZoneInfo('Africa/Kampala'));txt('Printed on: '+now.strftime('%A, %B %d, %Y'),104,1390,17,'Helvetica-BoldOblique',maxw=330);txt('at: '+now.strftime('%I:%M:%S %p'),447,1390,17,'Helvetica-BoldOblique',maxw=140);txt('This report is valid with an official stamp',929,1390,17,'Helvetica-BoldOblique','right',345)
     c.showPage();c.save();out.seek(0);return out
-
-@app.route('/reports/<int:lid>/o-details',methods=['GET','POST'])
-@login_required
-def o_report_details(lid):
-    year=request.values.get('year',type=int) or selected_academic_year(); term=request.values.get('term','TERM 1'); assessment=request.values.get('assessment','END OF TERM')
-    with db() as c:
-        l=c.execute("SELECT * FROM learners WHERE id=? AND level='O-Level' AND active=1 AND year=?",(lid,year)).fetchone()
-        if not l: abort(404)
-        if request.method=='POST':
-            teacher,head=[request.form.get(k,'').strip().upper() for k in ('teacher_comment','head_comment')]
-            aid=ensure_assessment('O-Level',l['class_name'],year,term,assessment)
-            c.execute('INSERT INTO comments(learner_id,assessment_id,teacher_comment,head_comment) VALUES(?,?,?,?) ON CONFLICT(learner_id,assessment_id) DO UPDATE SET teacher_comment=excluded.teacher_comment,head_comment=excluded.head_comment',(lid,aid,teacher,head))
-            flash('Report details saved.')
-            return redirect(url_for('report_preview',lid=lid,year=year,term=term,assessment=assessment))
-    _,_,meta=_o_report_data(lid,year,term,assessment)
-    return page('O-Level report details','''<h1>O-Level report details</h1><section class="panel"><h3>{{l.first_name}} {{l.last_name}} — {{term}} {{year}} — {{assessment}}</h3><form method="post"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="term" value="{{term}}"><input type="hidden" name="assessment" value="{{assessment}}">{% for k,label in fields %}<label>{{label}}</label>{% if k.endswith('comment') %}<textarea name="{{k}}">{{meta[k]}}</textarea>{% else %}<input value="{{meta[k]}}" readonly aria-readonly="true"><small>Automatically calculated from marks and requirements.</small>{% endif %}{% endfor %}<div class="actions"><span data-auto="edit"></span><a class="btn secondary" href="{{url_for('o_report_extras',level='O-Level',class_name=l.class_name,year=year,term=term,assessment=assessment)}}">Conduct / Fees / Project Work</a><a class="btn secondary" href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assessment)}}">Preview report</a></div></form></section>''',l=l,year=year,term=term,assessment=assessment,meta=meta,fields=[('result','Result'),('teacher_comment',"Class Teacher’s Remarks"),('head_comment',"Head Teacher’s Remarks")])
-
 
 # O-Level supplementary report entries. Retain the existing assessment-specific
 # storage so historical records remain compatible and other remarks are untouched.
@@ -2324,18 +2597,23 @@ def o_teacher_initials():
     return teacher_initials_page('O-Level')
 
 
-def make_pdf(lid, year, term, assessment):
-    with db() as c:
-        level=c.execute("SELECT level FROM learners WHERE id=?",(lid,)).fetchone()
-    if level and level[0]=="O-Level":
-        data=_o_report_data(lid,year,term,assessment)
+def make_pdf(lid, year, term, assessment, *, prepared_data=None):
+    if prepared_data is not None:
+        level = prepared_data[0]['level']
+    else:
+        with db() as c:
+            row = c.execute("SELECT level,class_name FROM learners WHERE id=? AND year=?",(lid,year)).fetchone()
+        level = row[0] if row else None
+        if level=='O-Level': sync_annual_promotions(row['class_name'],year,term,assessment)
+    if level == "O-Level":
+        data = prepared_data if prepared_data is not None else _o_report_data(lid,year,term,assessment)
         return _make_o_level_pdf(*data,year,term,assessment) if data else None
     from reportlab.lib.pagesizes import A4
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage
     from reportlab.lib import colors
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.enums import TA_CENTER
-    data = report_data(lid, year, term, assessment)
+    data = prepared_data if prepared_data is not None else report_data(lid, year, term, assessment)
     if not data: return None
     l, rows, comment = data
     if l['level'] == 'A-Level' and (l['stream'] or '').strip().casefold() in ('science', 'sciences'):
@@ -2489,50 +2767,113 @@ def _report_preview_images(pdf_bytes):
 @app.route('/reports/<int:lid>/preview')
 @login_required
 def report_preview(lid):
-    y = int(request.args.get('year') or selected_academic_year())
-    t = request.args.get('term', 'TERM 1')
-    a = request.args.get('assessment', 'END OF TERM')
+    y = selected_academic_year()
+    with db() as c:
+        learner = c.execute('SELECT * FROM learners WHERE id=? AND year=? AND active=1',(lid,y)).fetchone()
+    if not learner: abort(404)
+    return render_report_search(learner['level'], learner['class_name'], y, request.args.get('term','TERM 1'), request.args.get('assessment','END OF TERM'), (request.args.get('stream','') if report_stream(request.args.get('stream','')) == report_stream(learner['stream']) else ''), initial_lid=lid)
+
+
+@app.route('/reports/<int:lid>/preview-data')
+@login_required
+def report_preview_data(lid):
+    y = selected_academic_year()
+    t = request.args.get('term','TERM 1'); a = request.args.get('assessment','END OF TERM')
+    with db() as c:
+        l = c.execute('SELECT level FROM learners WHERE id=? AND year=? AND active=1',(lid,y)).fetchone()
+    if not l: abort(404)
+    if l['level']=='A-Level': a='END OF TERM'
     out = make_pdf(lid, y, t, a)
     if out is None: abort(404)
-    download = url_for('learner_pdf', lid=lid, year=y, term=t, assessment=a)
     try:
         images = _report_preview_images(out.getvalue())
     except Exception:
         app.logger.exception('Report preview rendering failed')
-        return page('Report preview', '<h1>Report preview</h1><section class="panel"><p>Report preview is temporarily unavailable. Please contact the system administrator.</p><a class="btn secondary" href="{{back}}">Back to reports</a><a class="btn" href="{{download}}">Download PDF</a></section>', back=url_for('reports'), download=download), 503
-    body = '''<h1>Report preview</h1><style>.preview-sheet{display:block;width:100%;height:auto;background:white;max-width:900px;margin:12px auto 24px;border:1px solid #d6dce3;box-shadow:0 2px 8px #0001}.preview-pages{overflow:auto}.preview-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.preview-sheet.zoomed{width:140%;max-width:none}@media print{.preview-toolbar,h1{display:none!important}.preview-sheet{width:100%;max-width:none;margin:0;border:0;box-shadow:none;break-after:page}.preview-sheet:last-child{break-after:auto}}</style><section class="panel"><div class="actions preview-toolbar"><a class="btn secondary" href="{{back}}">Back to reports</a><a class="btn" href="{{download}}">Download PDF</a><button type="button" class="secondary" onclick="document.querySelectorAll('.preview-sheet').forEach(function(i){i.classList.toggle('zoomed')})">Zoom in / out</button></div><div class="preview-pages">{% for image in images %}<img class="preview-sheet" src="data:image/png;base64,{{image}}" alt="Report page {{loop.index}}" decoding="async">{% endfor %}</div></section>'''
-    with db() as c:
-        learner = c.execute('SELECT level,class_name FROM learners WHERE id=?', (lid,)).fetchone()
-    back = url_for('reports', level=learner['level'], class_name=learner['class_name'], year=y, term=t, assessment=a) if learner else url_for('reports')
-    response = app.make_response(page('Report preview', body, images=images, download=download, back=back))
+        return jsonify(ok=False, message='Report preview unavailable.'), 503
+    finally:
+        out.close()
+    response = jsonify(images=images)
     response.headers['Cache-Control'] = 'private, no-store'
     return response
+
 
 @app.route('/reports/<int:lid>.pdf')
 @login_required
 def learner_pdf(lid):
-    y = int(request.args.get('year') or selected_academic_year()); t = request.args.get('term', 'TERM 1'); a = request.args.get('assessment', 'END OF TERM')
+    y = selected_academic_year(); t = request.args.get('term','TERM 1'); a = request.args.get('assessment','END OF TERM')
+    with db() as c:
+        l = c.execute('SELECT * FROM learners WHERE id=? AND year=? AND active=1',(lid,y)).fetchone()
+    if not l: abort(404)
+    if l['level']=='A-Level': a='END OF TERM'
     out = make_pdf(lid, y, t, a)
     if out is None: abort(404)
-    with db() as c:
-        l = c.execute('SELECT * FROM learners WHERE id=?', (lid,)).fetchone()
-    fn = f"{l['first_name']}_{l['last_name']}_{l['lin'] or l['admission_no'] or lid}.pdf"
+    fn = report_file_title(l['class_name'],y,t,a,l['level'],l['stream'],learner=l)
     return send_file(out, as_attachment=request.args.get('inline') != '1', download_name=fn, mimetype='application/pdf')
 
-@app.route('/reports/class.zip')
+
+def bulk_report_sort_key(data):
+    """Best performance first, using the same values printed on reports."""
+    learner, rows, meta = data
+    name = ((learner['first_name'] or '').casefold(), (learner['last_name'] or '').casefold(), learner['id'])
+    if learner['level'] == 'O-Level':
+        position = meta.get('position')
+        return (position is None, position if position is not None else 0, *name)
+    totals = [r['total'] for r in rows if r.get('total') is not None]
+    points = meta.get('total_points')
+    average = sum(totals) / len(totals) if totals else 0
+    # Preserve the report's points scale; zero points with recorded marks
+    # precedes a learner who has not been assessed at all.
+    return (not totals, points is None, -(points or 0), -average, *name)
+
+
+def prepare_bulk_reports(learners, level, year, term, assessment):
+    loader = _o_report_data if level == 'O-Level' else report_data
+    prepared = []
+    for learner in learners:
+        data = loader(learner['id'], year, term, assessment)
+        if data is None:
+            abort(409, description='A learner report could not be generated. Please reload the class and try again.')
+        prepared.append(data)
+    return sorted(prepared, key=bulk_report_sort_key)
+
+
+@app.route('/reports/class.zip')  # Legacy bookmarks remain functional; output is now PDF.
+@app.route('/reports/class.pdf')
 @login_required
 def class_pdf():
-    import zipfile
-    level = request.args.get('level', 'O-Level'); cls = selected_class(level, request.args.get('class_name'), strict='class_name' in request.args); y = int(request.args.get('year') or selected_academic_year()); term = request.args.get('term', 'TERM 1'); ass = request.args.get('assessment', 'END OF TERM')
-    with db() as c:
-        ls = c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND year=?', (level, cls, y)).fetchall()
+    import pypdfium2 as pdfium
+    level = request.args.get('level','O-Level'); cls = selected_class(level, request.args.get('class_name'), strict='class_name' in request.args)
+    y = selected_academic_year(); term = request.args.get('term','TERM 1'); ass = request.args.get('assessment','END OF TERM')
+    stream = report_stream(request.args.get('stream','')) if level=='A-Level' else ''
+    if level=='A-Level': ass='END OF TERM'
+    ls = report_roster(level, cls, y, stream)
+    if not ls: abort(404, description='No learners in the selected class and stream.')
+    # Name a homogeneous A-Level class by its stream even when All streams is selected.
+    if level=='A-Level' and not stream:
+        streams = {report_stream(l['stream']) for l in ls}
+        if len(streams)==1: stream=next(iter(streams))
+    if level=='O-Level': sync_annual_promotions(cls,y,term,ass)
+    prepared = prepare_bulk_reports(ls, level, y, term, ass)
     out = io.BytesIO()
-    with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
-        for l in ls:
-            pdf = make_pdf(l['id'], y, term, ass)
-            if pdf: z.writestr(f"{l['first_name']}_{l['last_name']}_{l['lin'] or l['admission_no'] or l['id']}.pdf", pdf.read())
+    combined = pdfium.PdfDocument.new()
+    try:
+        for data in prepared:
+            l = data[0]
+            report = make_pdf(l['id'], y, term, ass, prepared_data=data)
+            if report is None: abort(409, description='A learner report could not be generated. Please reload the class and try again.')
+            try:
+                source = pdfium.PdfDocument(report.getvalue())
+                try:
+                    combined.import_pages(source)
+                finally:
+                    source.close()
+            finally:
+                report.close()
+        combined.save(out)
+    finally:
+        combined.close()
     out.seek(0)
-    return send_file(out, as_attachment=True, download_name=f'{cls}_{term}_{y}_reports.zip', mimetype='application/zip')
+    return send_file(out, as_attachment=True, download_name=report_file_title(cls,y,term,ass,level,stream), mimetype='application/pdf')
 
 @app.route('/reports/export.csv')
 @login_required
