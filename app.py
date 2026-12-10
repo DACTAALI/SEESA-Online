@@ -546,6 +546,23 @@ def o_junior(cls):
     return o_key(cls) in ('s1','s2','senior1','senior2')
 def o_catalog(c):
     return [dict(r, group=o_group(r['name'])) for r in c.execute("SELECT id,name FROM subjects WHERE level='O-Level' AND active=1 ORDER BY name")]
+# Restore the original SEESA elective catalogue only when no elective
+# records exist. Do not overwrite, duplicate or reactivate existing subjects.
+O_DEFAULT_ELECTIVES = (
+    'Agriculture', 'Arabic', 'Art & Design', 'Christian Religious Education',
+    'Information and Communication Technology', 'Islamic Religious Education',
+    'Literature in English', 'Luganda', 'Lugha na Fasihi ya Kiswahili',
+)
+
+def ensure_o_elective_catalog(c):
+    names = [r[0] for r in c.execute("SELECT name FROM subjects WHERE level='O-Level'")]
+    if any(not o_group(name) for name in names):
+        return 0
+    # Called in a serialized startup transaction; existing subject IDs stay intact.
+    c.executemany("INSERT OR IGNORE INTO subjects(level,name,paper_count) VALUES('O-Level',?,1)",
+                  [(name,) for name in O_DEFAULT_ELECTIVES])
+    return len(O_DEFAULT_ELECTIVES)
+
 def o_choices(c, cls, raw):
     catalog = o_catalog(c)
     required = list(O_CORE) if o_junior(cls) else list(O_CORE)[:7]
@@ -557,6 +574,8 @@ def o_choices(c, cls, raw):
     try: elective = [int(x) for x in raw]
     except (ValueError, TypeError): raise ValueError('Invalid elective selection.')
     allowed = {r['id'] for r in catalog} - set(core)
+    if len(allowed) < 2:
+        raise ValueError('Fewer than two active elective subjects are configured. Add or activate subjects in the Subjects menu.')
     if len(elective)!=2 or len(set(elective))!=2 or not set(elective)<=allowed:
         raise ValueError('Select exactly two different elective subjects.')
     return core + elective
@@ -569,14 +588,14 @@ def o_allowed(c,lid,sid):
     rows = c.execute('SELECT subject_id FROM learner_subjects WHERE learner_id=?',(lid,)).fetchall()
     return not rows or sid in {r[0] for r in rows}
 
-O_PANEL = """<div id="o-choice" style="margin-top:18px"><h3>O-Level subject selection</h3><p>Compulsory subjects are automatically selected. Choose exactly two electives.</p><h4>Compulsory subjects</h4><div class="grid" id="o-core"></div><h4>Elective subjects</h4><div class="grid" id="o-electives"></div><p id="o-count" class="muted"></p></div>
+O_PANEL = """<div id="o-choice" style="margin-top:18px"><h3>O-Level subject selection</h3><p>Compulsory subjects are automatically selected. Choose exactly two electives.</p><h4>Compulsory subjects</h4><div class="grid" id="o-core"></div><h4>Elective subjects</h4><div class="grid" id="o-electives"></div><p id="o-catalog-warning" class="muted" role="status" hidden>Fewer than two active elective subjects are configured. Open <a href="{{ url_for('subjects') }}">Subjects</a> to add or activate elective subjects before saving.</p><p id="o-count" class="muted"></p></div>
 <script>(function(){
 const panel=document.getElementById('o-choice'), form=panel.closest('form'), level=form.querySelector('[name=level]'), cls=form.querySelector('[name=class_name]');
 const catalog={{ o_subjects|tojson }}, saved=new Set({{ o_saved|tojson }}), core=document.getElementById('o-core'), electives=document.getElementById('o-electives');
-function update(){const enabled=level.value==='O-Level';panel.hidden=!enabled;core.replaceChildren();electives.replaceChildren();if(!enabled)return;
+function update(){const enabled=level.value==='O-Level';panel.hidden=!enabled;panel.style.display=enabled?'':'none';core.replaceChildren();electives.replaceChildren();if(!enabled)return;
 const junior=['s1','s2','senior1','senior2'].includes(cls.value.toLowerCase().replace(/[^a-z0-9]/g,''));
 for(const s of catalog){const compulsory=!!s.group&&(junior||!['Physical Education','Entrepreneurship'].includes(s.group));const label=document.createElement('label');label.className='checkboxes';const box=document.createElement('input');box.type='checkbox';box.value=s.id;box.checked=compulsory||saved.has(s.id);box.disabled=compulsory;if(!compulsory){box.name='o_elective';box.addEventListener('change',()=>{if(box.checked&&electives.querySelectorAll('input:checked').length>2){box.checked=false;alert('Select only two elective subjects.');}if(box.checked)saved.add(s.id);else saved.delete(s.id);count();});}label.append(box,document.createTextNode(' '+s.name));(compulsory?core:electives).append(label);}count();}
-function count(){document.getElementById('o-count').textContent=electives.querySelectorAll('input:checked').length+' / 2 electives selected';}
+function count(){const boxes=Array.from(electives.querySelectorAll('input'));const n=boxes.filter(b=>b.checked).length;document.getElementById('o-count').textContent=n+' / 2 electives selected';document.getElementById('o-catalog-warning').hidden=boxes.length>=2;for(const b of boxes)b.disabled=n>=2&&!b.checked;}
 level.addEventListener('change',update);cls.addEventListener('change',update);form.addEventListener('submit',e=>{if(level.value==='O-Level'&&electives.querySelectorAll('input:checked').length!==2){e.preventDefault();alert('Select exactly two elective subjects.');}});update();})();</script>"""
 
 def learner_filter(values):
@@ -1713,10 +1732,12 @@ init_db()
 lin_init()
 academic_init()
 with db() as c:
+    c.execute('BEGIN IMMEDIATE')
     groups={o_group(r[0]) for r in c.execute("SELECT name FROM subjects WHERE level='O-Level'")}
     for name in O_CORE:
         if name not in groups:
             c.execute("INSERT OR IGNORE INTO subjects(level,name,paper_count) VALUES('O-Level',?,1)",(name,))
+    ensure_o_elective_catalog(c)
 _ensure_badge_file()
 
 if __name__ == '__main__':
