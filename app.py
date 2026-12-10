@@ -1432,6 +1432,8 @@ def import_marks_excel():
                                 v = value(row, 'PAPER ' + str(i))
                                 if v is None or str(v).strip() == '': vals.append(None); continue
                                 if i > int(s['paper_count'] or 1): raise ValueError('Mark supplied for a paper not configured for this subject.')
+                                if level=='O-Level' and str(v).strip().upper() in ('ABS','ABSENT'):
+                                    vals.append('ABS'); continue
                                 if isinstance(v, bool): raise ValueError('Marks must be numbers.')
                                 mark = float(v)
                                 if not isfinite(mark) or not 0 <= mark <= 100: raise ValueError('Marks must be between 0 and 100.')
@@ -1448,14 +1450,22 @@ def import_marks_excel():
                     if not pending: raise ValueError('No marks were supplied.')
                     c.execute('INSERT OR IGNORE INTO assessments(level,class_name,year,term,assessment) VALUES(?,?,?,?,?)', (level,cls,int(year),term,assess))
                     aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?',(level,cls,int(year),term,assess)).fetchone()[0]
-                    c.executemany('INSERT INTO marks(learner_id,subject_id,assessment_id,paper1,paper2,paper3) VALUES(?,?,?,?,?,?) ON CONFLICT(learner_id,subject_id,assessment_id) DO UPDATE SET paper1=COALESCE(excluded.paper1,marks.paper1),paper2=COALESCE(excluded.paper2,marks.paper2),paper3=COALESCE(excluded.paper3,marks.paper3)', [(lid,sid,aid,*vals) for (lid,sid),vals in pending.items()])
+                    for (lid,sid),vals in pending.items():
+                        for paper,value in enumerate(vals,1):
+                            if value is None: continue
+                            col='paper'+str(paper)
+                            c.execute(f'INSERT INTO marks(learner_id,subject_id,assessment_id,{col}) VALUES(?,?,?,?) ON CONFLICT(learner_id,subject_id,assessment_id) DO UPDATE SET {col}=excluded.{col}',(lid,sid,aid,None if value=='ABS' else value))
+                            if level=='O-Level':
+                                key=(lid,sid,aid,paper)
+                                if value=='ABS': c.execute('INSERT OR IGNORE INTO o_exam_absences VALUES(?,?,?,?)',key)
+                                else: c.execute('DELETE FROM o_exam_absences WHERE learner_id=? AND subject_id=? AND assessment_id=? AND paper=?',key)
                 flash(f'Import successful: {len(pending)} learner-subject records saved.')
                 return redirect(url_for('import_marks_excel', level=level,class_name=cls,year=year,term=term,assessment=assess))
             finally:
                 book.close()
         except Exception as e:
             flash('Import failed: ' + str(e))
-    body = '''<h1>Import marks</h1><section class="panel"><p>Select the examination details, download the class template, enter raw marks out of 100 and upload it. LIN is preferred. Older templates may use learner IDs or a uniquely matching registered name. Blank marks do not overwrite saved marks. Existing nonblank marks will be updated.</p><form method="post" enctype="multipart/form-data"><div class="grid">
+    body = '''<h1>Import marks</h1><section class="panel"><p>Select the examination details, download the class template, enter raw marks out of 100 and upload it. LIN is preferred. Older templates may use learner IDs or a uniquely matching registered name. Blank marks do not overwrite saved marks. Existing nonblank marks will be updated. For O-Level, blank stored marks count as absence; use ABS to clear an existing mark and record absence through an import.</p><form method="post" enctype="multipart/form-data"><div class="grid">
     {% for key,label,options,current in fields %}<div><label>{{label}}</label><select name="{{key}}">{% for x in options %}<option {{'selected' if x|string==current|string}}>{{x}}</option>{% endfor %}</select></div>{% endfor %}</div>
     <div class="actions"><button type="submit" formaction="{{url_for('marks_import_template')}}" formmethod="get" formnovalidate>Download Excel template</button></div><label>Excel marks file (.xlsx)</label><input type="file" name="file" accept=".xlsx" required><button onclick="return confirm('Import marks and update existing nonblank scores?')">Import marks</button></form>{% if errors %}<h3>Import errors</h3>{% for e in errors %}<p>{{e}}</p>{% endfor %}{% endif %}</section>'''
     return page('Import marks', body, errors=errors, fields=[('level','Level',['O-Level','A-Level'],level),('class_name','Class',classes,cls),('year','Year',[selected_academic_year()],year),('term','Term',terms,term),('assessment','Exam set',assessments,assess)])
@@ -1551,8 +1561,8 @@ def marks():
                     if lid not in permitted or not 1 <= paper <= count:
                         raise ValueError('Subject selection has changed or an invalid learner was submitted. Reload Marks Entry; no marks were changed.')
                     raw = request.form[key].strip()
-                    value = float(raw) if raw else None
-                    if value is not None and (not isfinite(value) or not 0 <= value <= 100):
+                    value = 'ABS' if level == 'O-Level' and raw.upper() in ('ABS','ABSENT') else float(raw) if raw else None
+                    if value is not None and value != 'ABS' and (not isfinite(value) or not 0 <= value <= 100):
                         raise ValueError('Marks must be between 0 and 100. No marks were changed.')
                     pending.setdefault(lid, {})[paper] = value
                 if pending:
@@ -1561,7 +1571,14 @@ def marks():
                     for lid, papers in pending.items():
                         # Unsubmitted paper fields are never cleared; submitted blanks retain the existing clear-mark behaviour.
                         cols = ['paper'+str(i) for i in sorted(papers)]
-                        vals = [papers[i] for i in sorted(papers)]
+                        vals = [None if papers[i] == 'ABS' else papers[i] for i in sorted(papers)]
+                        if level == 'O-Level':
+                            for paper,value in papers.items():
+                                key = (lid,selected['id'],aid,paper)
+                                if value == 'ABS':
+                                    c.execute('INSERT OR IGNORE INTO o_exam_absences VALUES(?,?,?,?)',key)
+                                else:
+                                    c.execute('DELETE FROM o_exam_absences WHERE learner_id=? AND subject_id=? AND assessment_id=? AND paper=?',key)
                         c.execute('INSERT INTO marks(learner_id,subject_id,assessment_id,'+','.join(cols)+') VALUES('+','.join('?' for _ in range(3+len(cols)))+') ON CONFLICT(learner_id,subject_id,assessment_id) DO UPDATE SET '+','.join(k+'=excluded.'+k for k in cols), (lid,selected['id'],aid,*vals))
             flash(f'Marks saved successfully for {len(pending)} learner(s).' if pending else 'No marks were submitted.')
         except (ValueError, TypeError, OverflowError) as e:
@@ -1581,6 +1598,8 @@ def marks():
                 (aid['id'], selected['id'])
             ).fetchall()
         } if aid and selected else {}
+
+        absences = {(r['learner_id'],r['paper']) for r in c.execute('SELECT learner_id,paper FROM o_exam_absences WHERE assessment_id=? AND subject_id=?',(aid['id'],selected['id']))} if aid and selected and level=='O-Level' else set()
 
     body = '''<h1>Marks entry</h1>
     <section class="panel">
@@ -1621,15 +1640,16 @@ def marks():
       <section class="panel">
         <h3>{{selected.name}} — {{level}} {{cls}}</h3>
         <p class="muted">{{ls|length}} learner(s) offering this subject in {{year}}. For electives and A-Level subject choices, register each learner’s subjects under Learners first.</p>
+        {% if level=='O-Level' %}<p class="muted">Enter a mark from 0 to 100. Blank required marks (or ABS) count as absence for the overall result.</p>{% endif %}
         <div class="tablewrap"><table>
           <tr><th>Learner</th>{% for i in range(1,selected.paper_count+1) %}<th>Paper {{i}}</th>{% endfor %}</tr>
           {% for l in ls %}
           <tr>
             <td>{{l.first_name}} {{l.last_name}} <span class="muted small">({{l.lin or l.admission_no or l.id}})</span></td>
             {% for i in range(1,selected.paper_count+1) %}
-            <td><input style="width:90px" type="number" min="0" max="100" step="0.1"
+            <td><input style="width:90px" {% if level=='O-Level' %}type="text" pattern="([0-9]{1,3}([.][0-9]+)?|[Aa][Bb][Ss]|[Aa][Bb][Ss][Ee][Nn][Tt])" title="0–100 or ABS"{% else %}type="number" min="0" max="100" step="0.1"{% endif %}
               name="m_{{l.id}}_{{i}}"
-              value="{{existing[l.id]['paper'+i|string] if l.id in existing and existing[l.id]['paper'+i|string] is not none else ''}}"></td>
+              value="{{'ABS' if (l.id,i) in absences else existing[l.id]['paper'+i|string] if l.id in existing and existing[l.id]['paper'+i|string] is not none else ''}}"></td>
             {% endfor %}
           </tr>
           {% else %}
@@ -1643,7 +1663,7 @@ def marks():
     return page(
         'Marks Entry', body, level=level, cls=cls, year=year, years=list(range(2026, 2051)), term=term,
         assess=assess, subs=subs, sid=sid, selected=selected, ls=ls,
-        existing=existing
+        existing=existing, absences=absences
     )
 
 @app.route('/reports')
@@ -1652,8 +1672,9 @@ def reports():
     level = request.args.get('level', 'O-Level'); cls = selected_class(level, request.args.get('class_name')); year = int(request.args.get('year') or selected_academic_year()); term = request.args.get('term', 'TERM 1'); assess = request.args.get('assessment', 'END OF TERM')
     with db() as c:
         ls = c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND year=? ORDER BY first_name,last_name', (level, cls, year)).fetchall()
-    body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}</select></div><div style="align-self:end"><span data-auto="load"></span></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a><a class="btn secondary" href="{{url_for('teachers',level=level,class_name=cls,year=year)}}">Teacher initials</a>{% if level=='O-Level' %}<a class="btn secondary" href="{{url_for('o_report_extras',class_name=cls,year=year,term=term,assessment=assess)}}">Conduct / Fees / Project Work</a>{% endif %}</div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>LIN</th><th>Level</th><th>Class</th><th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.lin or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a>{% if l.level=="O-Level" %} · <a href="{{url_for('o_report_details',lid=l.id,year=year,term=term,assessment=assess)}}">Edit report details</a>{% endif %}</td></tr>{% endfor %}</table></div></section>'''
-    return page('Report Cards', body, level=level, cls=cls, year=year, years=list(range(2026, 2051)), term=term, assess=assess, ls=ls)
+    results = _o_report_data(ls[0]['id'],year,term,assess,results_only=True) if level=='O-Level' and ls else {}
+    body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}</select></div><div style="align-self:end"><span data-auto="load"></span></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a><a class="btn secondary" href="{{url_for('teachers',level=level,class_name=cls,year=year)}}">Teacher initials</a>{% if level=='O-Level' %}<a class="btn secondary" href="{{url_for('o_report_extras',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Conduct / Fees / Project Work</a>{% endif %}</div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>LIN</th><th>Level</th><th>Class</th>{% if level=='O-Level' %}<th>RESULT</th>{% endif %}<th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.lin or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td>{% if level=='O-Level' %}<td>{{results.get(l.id,'')}}</td>{% endif %}<td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a>{% if l.level=="O-Level" %} · <a href="{{url_for('o_report_details',lid=l.id,year=year,term=term,assessment=assess)}}">Edit report details</a>{% endif %}</td></tr>{% endfor %}</table></div></section>'''
+    return page('Report Cards', body, level=level, cls=cls, year=year, years=list(range(2026, 2051)), term=term, assess=assess, ls=ls, results=results)
 
 def school_address_lines():
     postal = (setting('school_postal_address') or '').strip()
@@ -1928,6 +1949,7 @@ O_REPORT_SUBJECTS = (
 
 def o_report_init():
     with db() as c:
+        c.execute('CREATE TABLE IF NOT EXISTS o_exam_absences (learner_id INTEGER NOT NULL REFERENCES learners(id) ON DELETE CASCADE, subject_id INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE, assessment_id INTEGER NOT NULL REFERENCES assessments(id) ON DELETE CASCADE, paper INTEGER NOT NULL CHECK(paper BETWEEN 1 AND 3), PRIMARY KEY(learner_id,subject_id,assessment_id,paper))')
         c.execute('CREATE TABLE IF NOT EXISTS o_report_details (learner_id INTEGER NOT NULL REFERENCES learners(id) ON DELETE CASCADE, year INTEGER NOT NULL, term TEXT NOT NULL, assessment TEXT NOT NULL, result TEXT DEFAULT "", project_work TEXT DEFAULT "", fees_balance TEXT DEFAULT "", PRIMARY KEY(learner_id,year,term,assessment))')
         c.execute('CREATE TABLE IF NOT EXISTS o_report_initials (subject_id INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE, class_name TEXT NOT NULL, year INTEGER NOT NULL, term TEXT NOT NULL, initials TEXT NOT NULL, PRIMARY KEY(subject_id,class_name,year,term))')
 
@@ -1938,7 +1960,40 @@ def o_report_grade(mark):
         if mark >= threshold: return grade,label
     return '', ''
 
-def _o_report_data(lid, year, term, assessment):
+def o_subject_absent(sid, byid, scores, absences, lid, sets):
+    """Missing required papers and legacy explicit ABS entries mean absence."""
+    count = max(1, min(3, int(byid[sid]['paper_count'] or 1)))
+    for a in sets:
+        row = scores.get((lid,sid,a))
+        if any((lid,sid,a,p) in absences or row is None or row['paper'+str(p)] is None
+               for p in range(1,count+1)):
+            return True
+    return False
+
+
+def o_overall_result(ids, required, byid, scores, absences, lid, assessment, class_name, values):
+    """Subject-only O-Level result. Absence takes priority over curriculum checks.
+    S.1/S.2 require 11 subjects and S.3/S.4 require 9 subjects.
+    End-of-term subject grades retain the existing MID TERM 20% / END OF TERM 80% calculation.
+    """
+    ids = set(ids) & byid.keys()
+    sets = ('MID TERM','END OF TERM') if assessment=='END OF TERM' else (assessment,)
+    if not ids:
+        return '4'
+    if any(o_subject_absent(sid, byid, scores, absences, lid, sets) for sid in ids):
+        return '4'
+    expected = 11 if o_junior(class_name) else 9
+    groups = {o_group(byid[sid]['name']) for sid in ids}
+    distinct = {o_group(byid[sid]['name']) or o_key(byid[sid]['name']) for sid in ids}
+    electives = distinct - required
+    if len(ids) != expected or len(distinct) != expected or not required <= groups or len(electives) != 2:
+        return '2'
+    grades = [o_report_grade(values(lid,sid)[2])[0] for sid in ids]
+    if any(g not in ('A','B','C','D','E') for g in grades): return '4'
+    return '1' if any(g in ('A','B','C','D') for g in grades) else '3'
+
+
+def _o_report_data(lid, year, term, assessment, results_only=False):
     with db() as c:
         l=c.execute("SELECT * FROM learners WHERE id=? AND level='O-Level' AND active=1 AND year=?",(lid,year)).fetchone()
         if not l: return None
@@ -1951,6 +2006,7 @@ def _o_report_data(lid, year, term, assessment):
         scores={}
         for r in c.execute("SELECT m.*,a.assessment FROM marks m JOIN assessments a ON a.id=m.assessment_id JOIN learners l ON l.id=m.learner_id WHERE a.level='O-Level' AND a.class_name=? AND a.year=? AND a.term=? AND l.active=1 AND l.level='O-Level' AND l.class_name=? AND l.year=?",(cls,year,term,cls,year)):
             if r['assessment'] in sets: scores[r['learner_id'],r['subject_id'],r['assessment']]=r
+        absences={(r['learner_id'],r['subject_id'],r['assessment'],r['paper']) for r in c.execute("SELECT x.*,a.assessment FROM o_exam_absences x JOIN assessments a ON a.id=x.assessment_id WHERE a.level='O-Level' AND a.class_name=? AND a.year=? AND a.term=?",(cls,year,term)) if r['assessment'] in sets}
         initials=teacher_initials_for(c,'O-Level',cls,year,term)
         aid=c.execute("SELECT id FROM assessments WHERE level='O-Level' AND class_name=? AND year=? AND term=? AND assessment=?",(cls,year,term,assessment)).fetchone()
         comment=c.execute('SELECT * FROM comments WHERE learner_id=? AND assessment_id=?',(lid,aid[0])).fetchone() if aid else None
@@ -1972,6 +2028,10 @@ def _o_report_data(lid, year, term, assessment):
             return m,e,(m or 0)+(e or 0) if m is not None or e is not None else None
         v=mark(i,sid,assessment)
         return (v*.2 if v is not None and assessment=='MID TERM' else None),None,v
+    def result(i):
+        return o_overall_result(chosen[i] or offered(i), required, byid, scores, absences, i, assessment, cls, values)
+    if results_only:
+        return {r['id']:result(r['id']) for r in roster}
     def average(i):
         ids=offered(i)
         vals=[values(i,sid)[2] for sid in ids]
@@ -1993,10 +2053,12 @@ def _o_report_data(lid, year, term, assessment):
     for code,name,sid in rows:
         if sid not in ids: output.append((code,name,None,None,None,'','','')); continue
         mid,end,total=values(lid,sid); grade,desc=o_report_grade(total)
-        if total is None: desc='Missed Assessment'
+        if o_subject_absent(sid, byid, scores, absences, lid, sets):
+            grade,desc='','Absent'
+        elif total is None: desc=''
         output.append((code,name,mid,end,total,grade,desc,initials.get(sid,'')))
     _,overall=o_report_grade(avg)
-    return l,output,dict(average=avg,position=pos,count=len(roster),overall=overall+' Performance' if overall else '',teacher_comment=comment['teacher_comment'] or comment['class_teacher'] or '' if comment else '',head_comment=comment['head_comment'] or comment['head_teacher'] or '' if comment else '',conduct=comment['conduct'] or '' if comment else '',result=meta['result'] if meta else '',project_work=meta['project_work'] if meta else '',fees_balance=meta['fees_balance'] if meta else '')
+    return l,output,dict(average=avg,position=pos,count=len(roster),overall=overall+' Performance' if overall else '',teacher_comment=comment['teacher_comment'] or comment['class_teacher'] or '' if comment else '',head_comment=comment['head_comment'] or comment['head_teacher'] or '' if comment else '',conduct=comment['conduct'] or '' if comment else '',result=result(lid),project_work=meta['project_work'] if meta else '',fees_balance=meta['fees_balance'] if meta else '')
 
 def o_report_position_total(class_name, actual_count):
     # Fixed report denominators; actual class ranking and database counts are unchanged.
@@ -2096,14 +2158,13 @@ def o_report_details(lid):
         l=c.execute("SELECT * FROM learners WHERE id=? AND level='O-Level' AND active=1 AND year=?",(lid,year)).fetchone()
         if not l: abort(404)
         if request.method=='POST':
-            result,teacher,head=[request.form.get(k,'').strip().upper() for k in ('result','teacher_comment','head_comment')]
+            teacher,head=[request.form.get(k,'').strip().upper() for k in ('teacher_comment','head_comment')]
             aid=ensure_assessment('O-Level',l['class_name'],year,term,assessment)
-            c.execute('INSERT INTO o_report_details(learner_id,year,term,assessment,result) VALUES(?,?,?,?,?) ON CONFLICT(learner_id,year,term,assessment) DO UPDATE SET result=excluded.result',(lid,year,term,assessment,result))
             c.execute('INSERT INTO comments(learner_id,assessment_id,teacher_comment,head_comment) VALUES(?,?,?,?) ON CONFLICT(learner_id,assessment_id) DO UPDATE SET teacher_comment=excluded.teacher_comment,head_comment=excluded.head_comment',(lid,aid,teacher,head))
             flash('Report details saved.')
             return redirect(url_for('report_preview',lid=lid,year=year,term=term,assessment=assessment))
     _,_,meta=_o_report_data(lid,year,term,assessment)
-    return page('O-Level report details','''<h1>O-Level report details</h1><section class="panel"><h3>{{l.first_name}} {{l.last_name}} — {{term}} {{year}} — {{assessment}}</h3><form method="post"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="term" value="{{term}}"><input type="hidden" name="assessment" value="{{assessment}}">{% for k,label in fields %}<label>{{label}}</label>{% if k.endswith('comment') %}<textarea name="{{k}}">{{meta[k]}}</textarea>{% else %}<input name="{{k}}" value="{{meta[k]}}">{% endif %}{% endfor %}<div class="actions"><span data-auto="edit"></span><a class="btn secondary" href="{{url_for('o_report_extras',class_name=l.class_name,year=year,term=term,assessment=assessment)}}">Conduct / Fees / Project Work</a><a class="btn secondary" href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assessment)}}">Preview report</a></div></form></section>''',l=l,year=year,term=term,assessment=assessment,meta=meta,fields=[('result','Result'),('teacher_comment',"Class Teacher’s Remarks"),('head_comment',"Head Teacher’s Remarks")])
+    return page('O-Level report details','''<h1>O-Level report details</h1><section class="panel"><h3>{{l.first_name}} {{l.last_name}} — {{term}} {{year}} — {{assessment}}</h3><form method="post"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="term" value="{{term}}"><input type="hidden" name="assessment" value="{{assessment}}">{% for k,label in fields %}<label>{{label}}</label>{% if k.endswith('comment') %}<textarea name="{{k}}">{{meta[k]}}</textarea>{% else %}<input value="{{meta[k]}}" readonly aria-readonly="true"><small>Automatically calculated from marks and requirements.</small>{% endif %}{% endfor %}<div class="actions"><span data-auto="edit"></span><a class="btn secondary" href="{{url_for('o_report_extras',level='O-Level',class_name=l.class_name,year=year,term=term,assessment=assessment)}}">Conduct / Fees / Project Work</a><a class="btn secondary" href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assessment)}}">Preview report</a></div></form></section>''',l=l,year=year,term=term,assessment=assessment,meta=meta,fields=[('result','Result'),('teacher_comment',"Class Teacher’s Remarks"),('head_comment',"Head Teacher’s Remarks")])
 
 
 # O-Level supplementary report entries. Retain the existing assessment-specific
@@ -2480,12 +2541,20 @@ def export_marks():
     aid = ensure_assessment(level, cls, y, term, ass)
     out = io.StringIO()
     w = csv.writer(out)
-    w.writerow(['Admission No.', 'Index No.', 'Learner', 'Subject', 'Paper 1', 'Paper 2', 'Paper 3','LIN','PLE Year','PLE Index Number'])
+    w.writerow(['Admission No.', 'Index No.', 'Learner', 'Subject', 'Paper 1', 'Paper 2', 'Paper 3','LIN','PLE Year','PLE Index Number'] + (['RESULT'] if level=='O-Level' else []))
     with db() as c:
-        for l in c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND year=?', (level, cls, y)):
+        learners=c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND year=?',(level,cls,y)).fetchall()
+        results=_o_report_data(learners[0]['id'],y,term,ass,results_only=True) if level=='O-Level' and learners else {}
+        absences={(r['learner_id'],r['subject_id'],r['paper']) for r in c.execute('SELECT learner_id,subject_id,paper FROM o_exam_absences WHERE assessment_id=?',(aid,))} if level=='O-Level' else set()
+        for l in learners:
+            registered = {r[0] for r in c.execute('SELECT ls.subject_id FROM learner_subjects ls JOIN subjects s ON s.id=ls.subject_id WHERE ls.learner_id=? AND s.level=?',(l['id'],level))} if level=='O-Level' else set()
+            required = set(O_CORE if o_junior(cls) else list(O_CORE)[:7])
             for s in c.execute('SELECT * FROM subjects WHERE level=? AND active=1', (level,)):
                 m = c.execute('SELECT * FROM marks WHERE learner_id=? AND subject_id=? AND assessment_id=?', (l['id'], s['id'], aid)).fetchone()
-                if m: w.writerow([l['admission_no'], l['index_no'], l['first_name'] + ' ' + l['last_name'], s['name'], m['paper1'], m['paper2'], m['paper3'],l['lin'],l['ple_year'],l['ple_index_no']])
+                offered = level=='O-Level' and (s['id'] in registered or (not registered and o_group(s['name']) in required))
+                if m or offered:
+                    papers=['ABS' if (l['id'],s['id'],i) in absences else (m['paper'+str(i)] if m else None) for i in (1,2,3)]
+                    w.writerow([l['admission_no'], l['index_no'], l['first_name'] + ' ' + l['last_name'], s['name'], *papers,l['lin'],l['ple_year'],l['ple_index_no']] + ([results.get(l['id'],'')] if level=='O-Level' else []))
     return Response('\ufeff' + out.getvalue(), mimetype='text/csv', headers={'Content-Disposition': f'attachment; filename={cls}_{term}_{y}_marks.csv'})
 
 @app.route('/teachers', methods=['GET', 'POST'])
