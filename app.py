@@ -2054,7 +2054,7 @@ def _o_report_data(lid, year, term, assessment, results_only=False):
         if sid not in ids: output.append((code,name,None,None,None,'','','')); continue
         mid,end,total=values(lid,sid); grade,desc=o_report_grade(total)
         if o_subject_absent(sid, byid, scores, absences, lid, sets):
-            grade,desc='','Absent'
+            grade,desc='','Missed Assessment'
         elif total is None: desc=''
         output.append((code,name,mid,end,total,grade,desc,initials.get(sid,'')))
     _,overall=o_report_grade(avg)
