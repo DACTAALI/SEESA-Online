@@ -317,6 +317,45 @@ def teacher_initials_for(c, level, class_name, year, term=None):
     return result
 
 
+def a_level_offered_subject_ids(learner, subjects, chosen_ids):
+    """Use registered subjects first; decode legacy combination-only records safely."""
+    names = {s['id']: o_key(s['name']) for s in subjects}
+    gp = {sid for sid, name in names.items() if name in ('gp','generalpaper')}
+    registered = set(chosen_ids) & names.keys()
+    if registered - gp:
+        return registered | gp
+    offered = registered | gp
+    principal, _, subsidiary = str(learner['combination'] or '').upper().partition('/')
+    letters = re.sub(r'[^A-Z]', '', principal)
+    aliases = {
+        'B': ('biology',), 'C': ('chemistry',), 'M': ('mathematics','maths','mathematicsprincipal'),
+        'P': ('physics',), 'H': ('history',), 'G': ('geography',),
+        'D': ('christianreligiouseducation','cre','divinity'),
+        'I': ('islamicreligiouseducation','ire'), 'L': ('literatureinenglish','literature','luganda'),
+        'A': ('agriculture','agriculturalscience','fineart','art'),
+        'E': ('economics','entrepreneurship'), 'F': ('fineart','art'),
+        'U': ('luganda',), 'T': ('entrepreneurship',),
+    }
+    # Do not guess ambiguous elective letters. The explicit subject selection
+    # is authoritative, even if the combination text has not been updated.
+    if len(letters) == 3 and all(ch in aliases for ch in letters):
+        for ch in letters:
+            candidates = {sid for sid, name in names.items() if name in aliases[ch]}
+            if len(candidates) == 1:
+                offered.update(candidates)
+    else:
+        # Also accept full subject names separated by commas or plus signs.
+        for part in re.split(r'[,;+]', principal):
+            key = o_key(part)
+            offered.update(sid for sid, name in names.items() if key and key == name)
+    subkey = o_key(subsidiary)
+    subaliases = ('submath','submaths','submathematics','subsidiarymath','subsidiarymathematics','subsidiarymaths') if subkey in ('submath','submaths','submathematics','subsidiarymath','subsidiarymathematics','subsidiarymaths') else ('subict','subsidiaryict','ict') if subkey in ('subict','subsidiaryict','ict') else ()
+    candidates = {sid for sid, name in names.items() if name in subaliases}
+    if len(candidates) == 1:
+        offered.update(candidates)
+    return offered
+
+
 def report_data(lid, year, term, assessment):
     with db() as c:
         l = c.execute('SELECT * FROM learners WHERE id=?', (lid,)).fetchone()
@@ -324,6 +363,8 @@ def report_data(lid, year, term, assessment):
         subs = c.execute('SELECT * FROM subjects WHERE level=? AND active=1 ORDER BY name', (l['level'],)).fetchall()
         chosen_rows = c.execute('SELECT subject_id FROM learner_subjects WHERE learner_id=?', (lid,)).fetchall()
         selected_ids = {r['subject_id'] for r in chosen_rows} if chosen_rows else None
+        if l['level'] == 'A-Level':
+            selected_ids = a_level_offered_subject_ids(l, subs, selected_ids or set())
         display_names = {}
         stream = (l['stream'] or '').strip().casefold()
         if l['level'] == 'A-Level' and stream == 'arts':
@@ -337,6 +378,12 @@ def report_data(lid, year, term, assessment):
         assigned_initials = teacher_initials_for(c, l['level'], l['class_name'], year, term)
         for s in subs:
             details = []
+            offered = selected_ids is None or s['id'] in selected_ids
+            if not offered:
+                count = max(1, min(3, int(s['paper_count'] or 1)))
+                details = [((s['code'] or '') + (f'/{i}' if count > 1 else ''), None, None, None) for i in range(1, count + 1)] if l['level'] == 'A-Level' else []
+                rows.append({'subject': display_names.get(s['id'], s['name']), 'values': [], 'total': None, 'grade': '', 'description': '', 'points': None, 'details': details, 'initials': ''})
+                continue
             if l['level'] == 'A-Level':
                 mid = None
                 end = None
@@ -371,7 +418,9 @@ def report_data(lid, year, term, assessment):
                 total = sum(vals) / len(vals) if vals else None
                 details = []
                 g, d, p = grade_for(l, s['name'], total)
-            initials = assigned_initials.get(s['id'], '') if selected_ids is None or s['id'] in selected_ids or total is not None else ''
+            if total is None:
+                d = 'Missed Assessment'
+            initials = assigned_initials.get(s['id'], '')
             rows.append({'subject': display_names.get(s['id'], s['name']), 'values': vals, 'total': total, 'grade': g, 'description': d, 'points': p, 'details': details, 'initials': initials})
         aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?', (l['level'], l['class_name'], year, term, assessment)).fetchone()
         comment = c.execute('SELECT * FROM comments WHERE learner_id=? AND assessment_id=?', (lid, aid['id'])).fetchone() if aid else None
