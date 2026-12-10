@@ -293,6 +293,22 @@ def _filter_stream_subjects(subs, stream_order, selected_ids=None):
             used_ids.add(found['id'])
     return ordered, display_names
 
+def teacher_initials_for(c, level, class_name, year, term):
+    """Get subject assignments for a class and term; keep legacy A-Level defaults."""
+    result = {}
+    if level == 'A-Level':
+        for row in c.execute("SELECT s.id, t.initials FROM subjects s JOIN teachers5_t2 t ON lower(trim(s.name))=lower(trim(t.subject_name)) WHERE s.level=?", (level,)):
+            result[row['id']] = (row['initials'] or '').strip().upper()
+    # Accept old punctuation variants such as S 1 and S.1; exact class wins.
+    scoped = c.execute("SELECT t.subject_id,t.class_name,t.initials FROM o_report_initials t JOIN subjects s ON s.id=t.subject_id WHERE s.level=? AND t.year=? AND t.term=? ORDER BY t.class_name", (level,year,term)).fetchall()
+    for row in scoped:
+        if row['class_name'] != class_name and o_key(row['class_name']) == o_key(class_name):
+            result[row['subject_id']] = (row['initials'] or '').strip().upper()
+    for row in scoped:
+        if row['class_name'] == class_name:
+            result[row['subject_id']] = (row['initials'] or '').strip().upper()
+    return result
+
 def report_data(lid, year, term, assessment):
     with db() as c:
         l = c.execute('SELECT * FROM learners WHERE id=?', (lid,)).fetchone()
@@ -310,6 +326,7 @@ def report_data(lid, year, term, assessment):
             subs = [s for s in subs if s['id'] in selected_ids]
 
         rows = []
+        assigned_initials = teacher_initials_for(c, l['level'], l['class_name'], year, term)
         for s in subs:
             details = []
             if l['level'] == 'A-Level':
@@ -346,16 +363,7 @@ def report_data(lid, year, term, assessment):
                 total = sum(vals) / len(vals) if vals else None
                 details = []
                 g, d, p = grade_for(l, s['name'], total)
-            initials = ''
-            if l['level'] == 'A-Level':
-                scores = []
-                for component in ('MID TERM', 'END OF TERM'):
-                    ar = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?', (l['level'], l['class_name'], year, term, component)).fetchone()
-                    mr = c.execute('SELECT paper1,paper2,paper3 FROM marks WHERE learner_id=? AND subject_id=? AND assessment_id=?', (lid, s['id'], ar['id'])).fetchone() if ar else None
-                    if mr: scores.extend(mr[k] for k in ('paper1', 'paper2', 'paper3'))
-                if any(x is not None for x in scores):
-                    tr = c.execute('SELECT initials FROM teachers5_t2 WHERE lower(trim(subject_name))=lower(trim(?)) LIMIT 1', (s['name'],)).fetchone()
-                    initials = tr['initials'] if tr else ''
+            initials = assigned_initials.get(s['id'], '') if selected_ids is None or s['id'] in selected_ids or total is not None else ''
             rows.append({'subject': display_names.get(s['id'], s['name']), 'values': vals, 'total': total, 'grade': g, 'description': d, 'points': p, 'details': details, 'initials': initials})
         aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?', (l['level'], l['class_name'], year, term, assessment)).fetchone()
         comment = c.execute('SELECT * FROM comments WHERE learner_id=? AND assessment_id=?', (lid, aid['id'])).fetchone() if aid else None
@@ -539,6 +547,7 @@ def academic_setup():
                     if kind=='class':
                         c.execute('UPDATE learners SET class_name=? WHERE class_name=?',(name,old))
                         c.execute('UPDATE assessments SET class_name=? WHERE class_name=?',(name,old))
+                        c.execute('UPDATE o_report_initials SET class_name=? WHERE class_name=?',(name,old))
                     elif kind=='set':
                         c.execute('UPDATE assessments SET assessment=? WHERE assessment=?',(name,old))
                         c.execute('UPDATE academic_set_types SET set_name=? WHERE set_name=?',(name,old))
@@ -1232,7 +1241,7 @@ def reports():
     level = request.args.get('level', 'O-Level'); cls = request.args.get('class_name', academic_options('class')[0]); year = int(request.args.get('year') or date.today().year); term = request.args.get('term', 'TERM 1'); assess = request.args.get('assessment', 'END OF TERM')
     with db() as c:
         ls = c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND (level<>? OR year=?) ORDER BY first_name,last_name', (level, cls, 'O-Level', year)).fetchall()
-    body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}</select></div><div style="align-self:end"><span data-auto="load"></span></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a></div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>LIN</th><th>Level</th><th>Class</th><th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.lin or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a>{% if l.level=="O-Level" %} · <a href="{{url_for('o_report_details',lid=l.id,year=year,term=term,assessment=assess)}}">Edit report details</a>{% endif %}</td></tr>{% endfor %}</table></div></section>'''
+    body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}</select></div><div style="align-self:end"><span data-auto="load"></span></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a><a class="btn secondary" href="{{url_for('o_teacher_initials' if level=='O-Level' else 'teachers',class_name=cls,year=year,term=term)}}">Teacher initials</a></div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>LIN</th><th>Level</th><th>Class</th><th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.lin or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a>{% if l.level=="O-Level" %} · <a href="{{url_for('o_report_details',lid=l.id,year=year,term=term,assessment=assess)}}">Edit report details</a>{% endif %}</td></tr>{% endfor %}</table></div></section>'''
     return page('Report Cards', body, level=level, cls=cls, year=year, years=list(range(2026, 2051)), term=term, assess=assess, ls=ls)
 
 def school_address_lines():
@@ -1318,7 +1327,7 @@ def _make_science_a_level_pdf(l, rows, comment, year, term):
     xs=[85,242,310,390,470,543,615,847,937]
     top=279; head=65; bottom=807
     c.setFillColorRGB(0,0,0); rect(xs[0],top,xs[-1]-xs[0],head,True)
-    headers=['Subject Name','CODES','MID\n(Out of 20)','END\n(Out of 80)','TOTAL\nMARKS\n(%)','GRADE',"SUBJECT TEACHER’S\nREMARKS",'INITIALS']
+    headers=['Subject Name','CODES','MID\n(Out of 20)','END\n(Out of 80)','TOTAL\nMARKS\n(%)','GRADE',"SUBJECT TEACHER’S\nREMARKS",'TEACHER\nINITIALS']
     for i,s in enumerate(headers):
         para(s,xs[i]+4,top+3,xs[i+1]-xs[i]-8,head-6,17,'Times-Bold',True,'white')
         if i: c.setStrokeColorRGB(1,1,1); line(xs[i],top,xs[i],top+head,1); c.setStrokeColorRGB(0,0,0)
@@ -1432,7 +1441,7 @@ def _make_arts_a_level_pdf(l, rows, comment, year, term):
     xs=[85,242,310,390,470,543,615,847,937]
     top=279; head=65; bottom=807
     c.setFillColorRGB(0,0,0); rect(xs[0],top,xs[-1]-xs[0],head,True)
-    headers=['Subject Name','CODES','MID\n(Out of 20)','END\n(Out of 80)','TOTAL\nMARKS\n(%)','GRADE',"SUBJECT TEACHER’S\nREMARKS",'INITIALS']
+    headers=['Subject Name','CODES','MID\n(Out of 20)','END\n(Out of 80)','TOTAL\nMARKS\n(%)','GRADE',"SUBJECT TEACHER’S\nREMARKS",'TEACHER\nINITIALS']
     for i,s in enumerate(headers):
         para(s,xs[i]+4,top+3,xs[i+1]-xs[i]-8,head-6,17,'Times-Bold',True,'white')
         if i: c.setStrokeColorRGB(1,1,1); line(xs[i],top,xs[i],top+head,1); c.setStrokeColorRGB(0,0,0)
@@ -1525,7 +1534,7 @@ def _o_report_data(lid, year, term, assessment):
         scores={}
         for r in c.execute("SELECT m.*,a.assessment FROM marks m JOIN assessments a ON a.id=m.assessment_id JOIN learners l ON l.id=m.learner_id WHERE a.level='O-Level' AND a.class_name=? AND a.year=? AND a.term=? AND l.active=1 AND l.level='O-Level' AND l.class_name=? AND l.year=?",(cls,year,term,cls,year)):
             if r['assessment'] in sets: scores[r['learner_id'],r['subject_id'],r['assessment']]=r
-        initials={r['subject_id']:r['initials'] for r in c.execute('SELECT subject_id,initials FROM o_report_initials WHERE class_name=? AND year=? AND term=?',(cls,year,term))}
+        initials=teacher_initials_for(c,'O-Level',cls,year,term)
         aid=c.execute("SELECT id FROM assessments WHERE level='O-Level' AND class_name=? AND year=? AND term=? AND assessment=?",(cls,year,term,assessment)).fetchone()
         comment=c.execute('SELECT * FROM comments WHERE learner_id=? AND assessment_id=?',(lid,aid[0])).fetchone() if aid else None
         meta=c.execute('SELECT * FROM o_report_details WHERE learner_id=? AND year=? AND term=? AND assessment=?',(lid,year,term,assessment)).fetchone()
@@ -1568,7 +1577,7 @@ def _o_report_data(lid, year, term, assessment):
         if sid not in ids: output.append((code,name,None,None,None,'','','')); continue
         mid,end,total=values(lid,sid); grade,desc=o_report_grade(total)
         if total is None: desc='Missed Assessment'
-        output.append((code,name,mid,end,total,grade,desc,initials.get(sid,'') if total is not None else ''))
+        output.append((code,name,mid,end,total,grade,desc,initials.get(sid,'')))
     _,overall=o_report_grade(avg)
     return l,output,dict(average=avg,position=pos,count=len(roster),overall=overall+' Performance' if overall else '',teacher_comment=comment['teacher_comment'] or comment['class_teacher'] or '' if comment else '',head_comment=comment['head_comment'] or comment['head_teacher'] or '' if comment else '',conduct=comment['conduct'] or '' if comment else '',result=meta['result'] if meta else '',project_work=meta['project_work'] if meta else '',fees_balance=meta['fees_balance'] if meta else '')
 
@@ -1679,22 +1688,35 @@ def o_report_details(lid):
     _,_,meta=_o_report_data(lid,year,term,assessment)
     return page('O-Level report details','''<h1>O-Level report details</h1><section class="panel"><h3>{{l.first_name}} {{l.last_name}} — {{term}} {{year}} — {{assessment}}</h3><form method="post"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="term" value="{{term}}"><input type="hidden" name="assessment" value="{{assessment}}">{% for k,label in fields %}<label>{{label}}</label>{% if k.endswith('comment') %}<textarea name="{{k}}">{{meta[k]}}</textarea>{% else %}<input name="{{k}}" value="{{meta[k]}}">{% endif %}{% endfor %}<div class="actions"><span data-auto="edit"></span><a class="btn secondary" href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assessment)}}">Preview report</a></div></form></section>''',l=l,year=year,term=term,assessment=assessment,meta=meta,fields=[('result','Result'),('project_work','Project Work'),('fees_balance','Fees balance'),('teacher_comment',"Class Teacher’s Remarks"),('head_comment',"Head Teacher’s Remarks"),('conduct','Discipline / Conduct')])
 
+def teacher_initials_page(level):
+    classes = academic_options('class')
+    with db() as c:
+        existing = [r[0] for r in c.execute("SELECT DISTINCT class_name FROM learners WHERE level=? AND trim(class_name)<>'' ORDER BY class_name", (level,))]
+    classes = list(dict.fromkeys(classes + existing))
+    preferred = [x for x in classes if (o_key(x) in ('s1','s2','s3','s4','senior1','senior2','senior3','senior4') if level=='O-Level' else o_key(x) in ('s5','s6','senior5','senior6'))]
+    default = (existing or preferred or classes or ['S.1' if level=='O-Level' else 'S.5'])[0]
+    cls = request.values.get('class_name') or default
+    if cls not in classes: classes.append(cls)
+    year = request.values.get('year',type=int) or date.today().year
+    term = request.values.get('term','TERM 1')
+    if term not in ('TERM 1','TERM 2','TERM 3') or not 1900 <= year <= 2100: abort(400)
+    with db() as c:
+        subjects = c.execute("SELECT id,name FROM subjects WHERE level=? AND active=1 ORDER BY name", (level,)).fetchall()
+        if request.method=='POST':
+            for subject in subjects:
+                key = 'i_'+str(subject['id'])
+                if key not in request.form: continue
+                val = request.form[key].strip().upper()[:20]
+                c.execute('INSERT INTO o_report_initials(subject_id,class_name,year,term,initials) VALUES(?,?,?,?,?) ON CONFLICT(subject_id,class_name,year,term) DO UPDATE SET initials=excluded.initials', (subject['id'],cls,year,term,val))
+            flash('Teacher initials saved.')
+            if request.headers.get('X-SEESA-Autosave')=='1': return '', 200
+        initials = teacher_initials_for(c,level,cls,year,term)
+    return page(level+' teacher initials','''<h1>{{level}} teacher initials</h1><div class="actions"><a class="btn secondary" href="{{url_for('o_teacher_initials' if level=='A-Level' else 'teachers',year=year,term=term)}}">{{'O-Level' if level=='A-Level' else 'A-Level'}} teacher initials</a><a class="btn secondary" href="{{url_for('reports',level=level,class_name=cls,year=year,term=term)}}">Report cards</a></div><section class="panel"><p class="muted">Enter initials, for example N.M.S. They save automatically and appear on reports for the selected class, year and term. Previously saved A-Level initials are used as defaults until changed for this class and term.</p><form method="get" class="grid"><div><label>Class</label><select name="class_name">{% for x in classes %}<option {{'selected' if x==cls}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term">{% for t in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if t==term}}>{{t}}</option>{% endfor %}</select></div><span data-auto="load"></span></form><form method="post"><input type="hidden" name="class_name" value="{{cls}}"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="term" value="{{term}}"><div class="tablewrap"><table><tr><th>Subject</th><th>Teacher initials</th></tr>{% for s in subjects %}<tr><td>{{s.name}}</td><td><input name="i_{{s.id}}" value="{{initials.get(s.id,'')}}" maxlength="20" style="text-transform:uppercase"></td></tr>{% endfor %}</table></div><span data-auto="edit" data-partial="1"></span></form></section>''',level=level,classes=classes,cls=cls,year=year,years=sorted(set(range(2026,2051))|{year}),term=term,subjects=subjects,initials=initials)
+
 @app.route('/teachers/o-level',methods=['GET','POST'])
 @login_required
 def o_teacher_initials():
-    cls=request.values.get('class_name','S.1');year=request.values.get('year',type=int) or date.today().year;term=request.values.get('term','TERM 1')
-    with db() as c:
-        subjects=c.execute("SELECT id,name FROM subjects WHERE level='O-Level' AND active=1 ORDER BY name").fetchall()
-        if request.method=='POST':
-            for s in subjects:
-                key='i_'+str(s['id'])
-                if request.headers.get('X-SEESA-Autosave')=='1' and key not in request.form: continue
-                val=request.form.get(key,'').strip().upper()[:20]
-                c.execute('INSERT INTO o_report_initials VALUES(?,?,?,?,?) ON CONFLICT(subject_id,class_name,year,term) DO UPDATE SET initials=excluded.initials',(s['id'],cls,year,term,val))
-            flash('O-Level teacher initials saved.')
-            if request.headers.get('X-SEESA-Autosave')=='1': return '', 200
-        initials={r['subject_id']:r['initials'] for r in c.execute('SELECT * FROM o_report_initials WHERE class_name=? AND year=? AND term=?',(cls,year,term))}
-    return page('O-Level teacher initials','''<h1>O-Level teacher initials</h1><section class="panel"><form method="get" class="grid"><div><label>Class</label><input name="class_name" value="{{cls}}"></div><div><label>Year</label><input type="number" name="year" value="{{year}}"></div><div><label>Term</label><select name="term">{% for t in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if t==term}}>{{t}}</option>{% endfor %}</select></div><div><span data-auto="load"></span></div></form><form method="post"><input type="hidden" name="class_name" value="{{cls}}"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="term" value="{{term}}"><table><tr><th>Subject</th><th>Initials</th></tr>{% for s in subjects %}<tr><td>{{s.name}}</td><td><input name="i_{{s.id}}" value="{{initials.get(s.id,'')}}" maxlength="20"></td></tr>{% endfor %}</table><span data-auto="edit" data-partial="1"></span></form></section>''',cls=cls,year=year,term=term,subjects=subjects,initials=initials)
+    return teacher_initials_page('O-Level')
 
 def make_pdf(lid, year, term, assessment):
     with db() as c:
@@ -1922,25 +1944,7 @@ def export_marks():
 @app.route('/teachers', methods=['GET', 'POST'])
 @login_required
 def teachers():
-    if request.method == 'POST':
-        s = request.form.get('subject', '').strip()
-        i = request.form.get('initials', '').strip().upper()
-        if s:
-            with db() as c:
-                if not c.execute("SELECT 1 FROM subjects WHERE level='A-Level' AND active=1 AND name=?",(s,)).fetchone():
-                    flash('Choose an active A-Level subject.')
-                else:
-                    if i:
-                        c.execute('INSERT INTO teachers5_t2(subject_name,initials) VALUES(?,?) ON CONFLICT(subject_name) DO UPDATE SET initials=excluded.initials', (s, i))
-                    else:
-                        c.execute('DELETE FROM teachers5_t2 WHERE subject_name=?',(s,))
-                    flash('Teacher initials saved.')
-        if request.headers.get('X-SEESA-Autosave')=='1': return '', 200
-    with db() as c:
-        subs = c.execute("SELECT name FROM subjects WHERE level='A-Level' AND active=1 ORDER BY name").fetchall()
-        rows = c.execute('SELECT * FROM teachers5_t2 ORDER BY subject_name').fetchall()
-    body = '''<h1>A-Level teacher initials</h1><div class="actions"><a class="btn" href="{{url_for('o_teacher_initials')}}">O-Level teacher initials</a></div><section class="panel"><p class="muted">Initials are saved automatically for each subject.</p>{% for subject in subs %}<form method="post" class="grid"><input type="hidden" name="subject" value="{{subject.name}}"><div><label>{{subject.name}}</label><input name="initials" maxlength="12" value="{{initials.get(subject.name,'')}}"></div><div><span data-auto="edit"></span></div></form>{% endfor %}</section>'''
-    return page('Teacher initials', body, subs=subs, rows=rows, initials={r['subject_name']:r['initials'] for r in rows})
+    return teacher_initials_page('A-Level')
 
 @app.route('/teachers/<int:tid>/delete', methods=['POST'])
 @login_required
