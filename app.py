@@ -1132,8 +1132,8 @@ def marks():
 def reports():
     level = request.args.get('level', 'O-Level'); cls = request.args.get('class_name', academic_options('class')[0]); year = int(request.args.get('year') or date.today().year); term = request.args.get('term', 'TERM 1'); assess = request.args.get('assessment', 'END OF TERM')
     with db() as c:
-        ls = c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? ORDER BY first_name,last_name', (level, cls)).fetchall()
-    body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level" onchange="this.form.submit()"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name" onchange="this.form.submit()">{% for x in academic_classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year" onchange="this.form.submit()">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term" onchange="this.form.submit()">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment" onchange="this.form.submit()">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}</select></div><div style="align-self:end"><button>Show class</button></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a></div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>LIN</th><th>Level</th><th>Class</th><th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.lin or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a></td></tr>{% endfor %}</table></div></section>'''
+        ls = c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND (level<>? OR year=?) ORDER BY first_name,last_name', (level, cls, 'O-Level', year)).fetchall()
+    body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level" onchange="this.form.submit()"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name" onchange="this.form.submit()">{% for x in academic_classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year" onchange="this.form.submit()">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term" onchange="this.form.submit()">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment" onchange="this.form.submit()">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}</select></div><div style="align-self:end"><button>Show class</button></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a></div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>LIN</th><th>Level</th><th>Class</th><th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.lin or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a>{% if l.level=="O-Level" %} · <a href="{{url_for('o_report_details',lid=l.id,year=year,term=term,assessment=assess)}}">Edit report details</a>{% endif %}</td></tr>{% endfor %}</table></div></section>'''
     return page('Report Cards', body, level=level, cls=cls, year=year, years=list(range(2026, 2051)), term=term, assess=assess, ls=ls)
 
 def school_address_lines():
@@ -1383,7 +1383,217 @@ def _make_arts_a_level_pdf(l, rows, comment, year, term):
     txt('This report is valid with an official stamp',927,1422,18,'Helvetica-BoldOblique','right',360)
     c.showPage();c.save();out.seek(0);return out
 
+# O-Level report card: fixed reference layout, with the full printed subject list.
+O_REPORT_SUBJECTS = (
+    ('112','English Language',('english','englishlanguage')),
+    ('456','Mathematics',('math','maths','mathematics')),
+    ('241','History & Pol Educ',('history','historyandpoliticaleducation','historypoliticaleducation','historyandpoliticaled','historypoleduc')),
+    ('273','Geography',('geography',)), ('535','Physics',('physics',)),
+    ('553','Biology',('biology',)), ('545','Chemistry',('chemistry',)),
+    ('335','Luganda',('luganda',)), ('225','IRE',('ire','islamicreligiouseducation')),
+    ('223','CRE',('cre','christianreligiouseducation')),
+    ('845','Entrepreneurship',('entrepreneurship','entrepreneurshipeducation','ent')),
+    ('336','Lugha Ya Kiswahili',('lughanafasihiyakiswahili','lughayakiswahili','kiswahili','swahili')),
+    ('840','ICT',('ict','informationandcommunicationtechnology','informationcommunicationtechnology')),
+    ('527','Agriculture',('agriculture','agriculturalscience')),
+    ('612','Art & Design (IPS)',('artdesign','artanddesign','artdesignips','fineart','art')),
+    ('208','Literature',('literature','literatureinenglish')),
+    ('555','Physical Educ',('physicaleducation','physicaleduc','pe')),
+)
+
+def o_report_init():
+    with db() as c:
+        c.execute('CREATE TABLE IF NOT EXISTS o_report_details (learner_id INTEGER NOT NULL REFERENCES learners(id) ON DELETE CASCADE, year INTEGER NOT NULL, term TEXT NOT NULL, assessment TEXT NOT NULL, result TEXT DEFAULT "", project_work TEXT DEFAULT "", fees_balance TEXT DEFAULT "", PRIMARY KEY(learner_id,year,term,assessment))')
+        c.execute('CREATE TABLE IF NOT EXISTS o_report_initials (subject_id INTEGER NOT NULL REFERENCES subjects(id) ON DELETE CASCADE, class_name TEXT NOT NULL, year INTEGER NOT NULL, term TEXT NOT NULL, initials TEXT NOT NULL, PRIMARY KEY(subject_id,class_name,year,term))')
+
+def o_report_grade(mark):
+    if mark is None: return '', ''
+    # The sample's identifier scale is on a three-point scale (mark * 3 / 100).
+    for threshold, grade, label in ((80,'A','Exceptional'),(70,'B','Outstanding'),(55,'C','Satisfactory'),(44,'D','Basic'),(0,'E','Elementary')):
+        if mark >= threshold: return grade,label
+    return '', ''
+
+def _o_report_data(lid, year, term, assessment):
+    with db() as c:
+        l=c.execute("SELECT * FROM learners WHERE id=? AND level='O-Level' AND active=1 AND year=?",(lid,year)).fetchone()
+        if not l: return None
+        cls=l['class_name']
+        roster=c.execute("SELECT id FROM learners WHERE active=1 AND level='O-Level' AND class_name=? AND year=?",(cls,year)).fetchall()
+        subjects=c.execute("SELECT * FROM subjects WHERE level='O-Level' ORDER BY active DESC,id").fetchall()
+        chosen={r['id']:set() for r in roster}
+        for r in c.execute("SELECT ls.learner_id,ls.subject_id FROM learner_subjects ls JOIN learners l ON l.id=ls.learner_id JOIN subjects s ON s.id=ls.subject_id WHERE l.active=1 AND l.level='O-Level' AND l.class_name=? AND l.year=? AND s.level='O-Level'",(cls,year)): chosen[r['learner_id']].add(r['subject_id'])
+        sets=('MID TERM','END OF TERM') if assessment=='END OF TERM' else (assessment,)
+        scores={}
+        for r in c.execute("SELECT m.*,a.assessment FROM marks m JOIN assessments a ON a.id=m.assessment_id JOIN learners l ON l.id=m.learner_id WHERE a.level='O-Level' AND a.class_name=? AND a.year=? AND a.term=? AND l.active=1 AND l.level='O-Level' AND l.class_name=? AND l.year=?",(cls,year,term,cls,year)):
+            if r['assessment'] in sets: scores[r['learner_id'],r['subject_id'],r['assessment']]=r
+        initials={r['subject_id']:r['initials'] for r in c.execute('SELECT subject_id,initials FROM o_report_initials WHERE class_name=? AND year=? AND term=?',(cls,year,term))}
+        aid=c.execute("SELECT id FROM assessments WHERE level='O-Level' AND class_name=? AND year=? AND term=? AND assessment=?",(cls,year,term,assessment)).fetchone()
+        comment=c.execute('SELECT * FROM comments WHERE learner_id=? AND assessment_id=?',(lid,aid[0])).fetchone() if aid else None
+        meta=c.execute('SELECT * FROM o_report_details WHERE learner_id=? AND year=? AND term=? AND assessment=?',(lid,year,term,assessment)).fetchone()
+    byid={s['id']:s for s in subjects}
+    required=set(O_CORE if o_junior(cls) else list(O_CORE)[:7])
+    def offered(i):
+        # Preserve historical scores, including for unconfigured legacy learners.
+        return chosen[i] | {sid for sid,s in byid.items() if s['active'] and o_group(s['name']) in required} | {sid for (li,sid,a),v in scores.items() if li==i and any(v[f'paper{p}'] is not None for p in (1,2,3)) and not chosen[i]}
+    def mark(i,sid,a):
+        r=scores.get((i,sid,a)); s=byid.get(sid)
+        if not r or not s: return None
+        vals=[float(r[f'paper{p}']) for p in range(1,max(1,min(3,int(s['paper_count'] or 1)))+1) if r[f'paper{p}'] is not None]
+        return sum(vals)/len(vals) if vals else None
+    def values(i,sid):
+        if assessment=='END OF TERM':
+            m,e=mark(i,sid,'MID TERM'),mark(i,sid,'END OF TERM')
+            m=None if m is None else m*.2; e=None if e is None else e*.8
+            return m,e,(m or 0)+(e or 0) if m is not None or e is not None else None
+        v=mark(i,sid,assessment)
+        return (v*.2 if v is not None and assessment=='MID TERM' else None),None,v
+    def average(i):
+        ids=offered(i)
+        vals=[values(i,sid)[2] for sid in ids]
+        return sum(v or 0 for v in vals)/len(ids) if ids and any(v is not None for v in vals) else None
+    averages={r['id']:average(r['id']) for r in roster}
+    avg=averages[lid]
+    pos=1+sum(v is not None and v>avg+1e-8 for v in averages.values()) if avg is not None else None
+    ids=offered(lid); rows=[]; used=set()
+    for code,name,aliases in O_REPORT_SUBJECTS:
+        candidates=[s for s in subjects if o_key(s['name']) in aliases and s['id'] not in used]
+        s=next((s for s in candidates if s['id'] in ids),candidates[0] if candidates else None)
+        sid=s['id'] if s else None
+        if sid is not None: used.add(sid)
+        rows.append((code,name,sid))
+    # Include additional registered subjects (e.g. Arabic) without dropping template rows.
+    for s in subjects:
+        if s['id'] in ids and s['id'] not in used: rows.append((s['code'] or '',s['name'],s['id']))
+    output=[]
+    for code,name,sid in rows:
+        if sid not in ids: output.append((code,name,None,None,None,'','','')); continue
+        mid,end,total=values(lid,sid); grade,desc=o_report_grade(total)
+        if total is None: desc='Missed Assessment'
+        output.append((code,name,mid,end,total,grade,desc,initials.get(sid,'') if total is not None else ''))
+    _,overall=o_report_grade(avg)
+    return l,output,dict(average=avg,position=pos,count=len(roster),overall=overall+' Performance' if overall else '',teacher_comment=comment['teacher_comment'] or comment['class_teacher'] or '' if comment else '',head_comment=comment['head_comment'] or comment['head_teacher'] or '' if comment else '',conduct=comment['conduct'] or '' if comment else '',result=meta['result'] if meta else '',project_work=meta['project_work'] if meta else '',fees_balance=meta['fees_balance'] if meta else '')
+
+def _make_o_level_pdf(l, rows, meta, year, term, assessment):
+    from reportlab.pdfgen import canvas
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.utils import ImageReader
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Paragraph
+    from reportlab.lib.enums import TA_LEFT,TA_CENTER
+    from xml.sax.saxutils import escape
+    from zoneinfo import ZoneInfo
+    out=io.BytesIO(); c=canvas.Canvas(out,pagesize=A4,pageCompression=1); c.setTitle('SEESA O-Level Assessment Report Card')
+    W,H=A4; c.scale(W/1024,H/1450)
+    def line(x,y,x2,y2,w=1.2):
+        c.setLineWidth(w); c.line(x,1450-y,x2,1450-y2)
+    def txt(s,x,y,size=19,font='Helvetica',align='left',maxw=None):
+        s=str(s if s is not None else '')
+        if maxw:
+            while size>7 and c.stringWidth(s,font,size)>maxw: size-=.5
+        c.setFont(font,size); (c.drawCentredString if align=='center' else c.drawRightString if align=='right' else c.drawString)(x,1450-y,s)
+    def para(s,x,y,w,h,size=17,font='Helvetica',center=False,top=False):
+        s=escape(str(s or '')).replace('\n','<br/>')
+        while True:
+            p=Paragraph(s,ParagraphStyle('o',fontName=font,fontSize=size,leading=size*1.10,alignment=TA_CENTER if center else TA_LEFT))
+            _,ph=p.wrap(w,h)
+            if ph<=h or size<=7: break
+            size-=.5
+        p.drawOn(c,x,1450-y-ph if top else 1450-y-(h+ph)/2)
+    def shade(x,y,w,h):
+        c.setFillGray(.74); c.rect(x,1450-y-h,w,h,stroke=0,fill=1); c.setFillGray(0)
+    badge=_resolve_badge_path()
+    if badge: c.drawImage(ImageReader(badge),100,1450-208,width=140,height=160,preserveAspectRatio=True,anchor='c',mask='auto')
+    txt(setting('school_name') or 'SEESA HIGH SCHOOL',566,96,57,'Times-Bold','center',700)
+    contacts=[(a,'Times-Italic') for a in school_address_lines()]
+    email=setting('school_email') or setting('email')
+    if email: contacts.append(('Email: '+email,'Times-Italic'))
+    contacts.extend((a,'Times-BoldItalic') for a in school_telephone_lines())
+    step=min(19,96/max(1,len(contacts))); yy=127
+    for val,font in contacts:
+        txt(val,556,yy,18,font,'center',650); yy+=step
+    txt("'O' LEVEL "+assessment+" ASSESSMENT REPORT CARD",512,246,25,'Times-Bold','center',835);line(93,250,928,250,3)
+    txt('Name: '+(l['first_name']+' '+(l['last_name'] or '')).strip(),98,272,21,'Helvetica-Bold',maxw=490)
+    txt('Term: '+str(term).replace('TERM','').strip(),610,272,22,'Times-Bold',maxw=120);txt('Year: '+str(year),746,272,22,'Times-Bold')
+    txt('Class: '+l['class_name'],98,308,22,'Times-Bold',maxw=130);txt("Learner's ID: "+str(l['lin'] or ''),236,308,21,'Times-Bold',maxw=400)
+    p=meta['position']; suffix='th' if p is None or 11<=p%100<=13 else {1:'st',2:'nd',3:'rd'}.get(p%10,'th')
+    txt('Position: '+(f'{p}{suffix} Out Of {meta["count"]}' if p else '—'),922,308,21,'Times-Bold','right',300)
+    xs=[95,295,363,430,493,557,842,927]; top=319; hh=39; bottom=841; rh=(bottom-top-hh)/max(1,len(rows))
+    shade(xs[0],top,xs[-1]-xs[0],hh)
+    for i,s in enumerate(['SUBJECT','MID\n(X/20)','END\n(X/80)','TOTAL\n(X/100)','GRADE','DESCRIPTOR','TEACHER\nINITIALS']): para(s,xs[i]+5,top,xs[i+1]-xs[i]-10,hh,13 if i==4 else 15,'Times-Bold' if i in (0,5) else 'Helvetica-Bold',i!=0)
+    for x in xs:line(x,top,x,bottom)
+    line(xs[0],top,xs[-1],top);line(xs[0],top+hh,xs[-1],top+hh)
+    def fmt(n): return '' if n is None else str(int(n+.5))
+    for j,(code,name,mid,end,total,grade,desc,initials) in enumerate(rows):
+        y=top+hh+j*rh
+        for i,s in enumerate([(code+' '+name).strip(),fmt(mid),fmt(end),fmt(total),grade,desc,initials]):
+            para(s,xs[i]+5,y,xs[i+1]-xs[i]-10,rh,min(19,rh*.78),'Helvetica-Bold' if i in (3,4) else 'Times-Roman' if i==5 else 'Helvetica',i!=0)
+        line(xs[0],y+rh,xs[-1],y+rh)
+    shade(95,841,832,65)
+    for y in (841,873,906):line(95,y,927,y)
+    for x in (95,493,927):line(x,841,x,906)
+    line(430,841,430,873)
+    txt('Average Total Mark',262,863,22,'Times-Bold','center',320);txt('' if meta['average'] is None else f"{meta['average']:.2f}",461,864,19,'Helvetica-Bold','center',59)
+    txt('Result  '+str(meta['result'] or ''),500,863,21,'Times-Bold',maxw=170);txt('Project Work  '+str(meta['project_work'] or ''),681,863,20,'Times-Bold',maxw=239)
+    txt('Overall Descriptor',294,895,22,'Times-Bold','center');txt(meta['overall'],499,896,19,'Helvetica-Bold',maxw=420)
+    txt("Class Teacher's Remarks:",98,925,20,'Times-Bold');txt("Head Teacher's Remarks:",564,925,20,'Times-Bold')
+    for x,w,n in [(96,420,3),(565,346,6)]:
+        c.setDash(1,4)
+        for j in range(n):line(x,950+j*22,x+w,950+j*22,.6)
+        c.setDash()
+    para(meta['teacher_comment'],96,930,421,69,18,top=True);para(meta['head_comment'],565,930,347,122,18,top=True)
+    txt('Signature:........................................',98,1036,17,'Times-Roman');txt('Discipline/Conduct: '+str(meta['conduct'] or ''),98,1071,18,'Times-Roman',maxw=445)
+    txt('Next term commences on: '+(setting('next_term_date') or '........................'),98,1100,18,'Times-Roman',maxw=453)
+    txt('Fees balance: '+(meta['fees_balance'] or setting('school_fees_balance') or '........................'),98,1130,18,'Times-Roman',maxw=445)
+    txt('Signature',567,1076,18,'Times-Roman');txt('................................................',567,1115,18,'Times-Roman');txt('Official Stamp',705,1131,18,'Times-Italic','center')
+    txt('SCHOOL FEES MOBILE MONEY NUMBER-'+(setting('school_fees_mobile_money') or setting('fees_mobile_money') or '........................'),512,1151,18,'Times-Bold','center',835)
+    gx=[96,240,297,439,902]; gy=[1158,1185,1218,1251,1284,1317,1352]
+    levels=['Exceptional','Outstanding','Satisfactory','Basic','Elementary']
+    descriptors=['Demonstrates an exceptional level of competence by applying knowledge and skills in real life situations creatively.','Demonstrates a high level of competency by applying the acquired knowledge and skills in real life situations.','Demonstrates an adequate level of competency by applying the acquired knowledge and skills in real life situations.','Demonstrates a minimum level of competency by applying the acquired knowledge and skills in real life situations.','Demonstrates below the basic level of competency by applying the acquired knowledge and skills in real life situations.']
+    table=[['Identifier Range','Grade','Achievement Level','Descriptor']]+list(zip(['2.4-3.0','2.1-2.39','1.65-2.09','1.32-1.64','0.1-1.31'],'ABCDE',levels,descriptors))
+    for x in gx:line(x,gy[0],x,gy[-1],.65)
+    for y in gy:line(gx[0],y,gx[-1],y,.65)
+    for j,row in enumerate(table):
+        for i,s in enumerate(row):para(s,gx[i]+7,gy[j],gx[i+1]-gx[i]-14,gy[j+1]-gy[j],14 if i==3 else 15,'Times-Bold' if j==0 or i in (1,2) else 'Times-Roman',i==1)
+    now=datetime.now(ZoneInfo('Africa/Kampala'));txt('Printed on: '+now.strftime('%A, %B %d, %Y'),104,1390,17,'Helvetica-BoldOblique',maxw=330);txt('at: '+now.strftime('%I:%M:%S %p'),447,1390,17,'Helvetica-BoldOblique',maxw=140);txt('This report is valid with an official stamp',929,1390,17,'Helvetica-BoldOblique','right',345)
+    c.showPage();c.save();out.seek(0);return out
+
+@app.route('/reports/<int:lid>/o-details',methods=['GET','POST'])
+@login_required
+def o_report_details(lid):
+    year=request.values.get('year',type=int) or date.today().year; term=request.values.get('term','TERM 1'); assessment=request.values.get('assessment','END OF TERM')
+    with db() as c:
+        l=c.execute("SELECT * FROM learners WHERE id=? AND level='O-Level' AND active=1 AND year=?",(lid,year)).fetchone()
+        if not l: abort(404)
+        if request.method=='POST':
+            vals=[request.form.get(k,'').strip() for k in ('result','project_work','fees_balance','teacher_comment','head_comment','conduct')]
+            aid=ensure_assessment('O-Level',l['class_name'],year,term,assessment)
+            c.execute('INSERT INTO o_report_details VALUES(?,?,?,?,?,?,?) ON CONFLICT(learner_id,year,term,assessment) DO UPDATE SET result=excluded.result,project_work=excluded.project_work,fees_balance=excluded.fees_balance',(lid,year,term,assessment,*vals[:3]))
+            c.execute('INSERT INTO comments(learner_id,assessment_id,teacher_comment,head_comment,conduct) VALUES(?,?,?,?,?) ON CONFLICT(learner_id,assessment_id) DO UPDATE SET teacher_comment=excluded.teacher_comment,head_comment=excluded.head_comment,conduct=excluded.conduct',(lid,aid,*vals[3:]))
+            flash('Report details saved.')
+            return redirect(url_for('report_preview',lid=lid,year=year,term=term,assessment=assessment))
+    _,_,meta=_o_report_data(lid,year,term,assessment)
+    return page('O-Level report details','''<h1>O-Level report details</h1><section class="panel"><h3>{{l.first_name}} {{l.last_name}} — {{term}} {{year}} — {{assessment}}</h3><form method="post"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="term" value="{{term}}"><input type="hidden" name="assessment" value="{{assessment}}">{% for k,label in fields %}<label>{{label}}</label>{% if k.endswith('comment') %}<textarea name="{{k}}">{{meta[k]}}</textarea>{% else %}<input name="{{k}}" value="{{meta[k]}}">{% endif %}{% endfor %}<div class="actions"><button>Save and preview</button></div></form></section>''',l=l,year=year,term=term,assessment=assessment,meta=meta,fields=[('result','Result'),('project_work','Project Work'),('fees_balance','Fees balance'),('teacher_comment',"Class Teacher’s Remarks"),('head_comment',"Head Teacher’s Remarks"),('conduct','Discipline / Conduct')])
+
+@app.route('/teachers/o-level',methods=['GET','POST'])
+@login_required
+def o_teacher_initials():
+    cls=request.values.get('class_name','S.1');year=request.values.get('year',type=int) or date.today().year;term=request.values.get('term','TERM 1')
+    with db() as c:
+        subjects=c.execute("SELECT id,name FROM subjects WHERE level='O-Level' AND active=1 ORDER BY name").fetchall()
+        if request.method=='POST':
+            for s in subjects:
+                val=request.form.get('i_'+str(s['id']),'').strip().upper()[:20]
+                c.execute('INSERT INTO o_report_initials VALUES(?,?,?,?,?) ON CONFLICT(subject_id,class_name,year,term) DO UPDATE SET initials=excluded.initials',(s['id'],cls,year,term,val))
+            flash('O-Level teacher initials saved.')
+        initials={r['subject_id']:r['initials'] for r in c.execute('SELECT * FROM o_report_initials WHERE class_name=? AND year=? AND term=?',(cls,year,term))}
+    return page('O-Level teacher initials','''<h1>O-Level teacher initials</h1><section class="panel"><form method="get" class="grid"><div><label>Class</label><input name="class_name" value="{{cls}}"></div><div><label>Year</label><input type="number" name="year" value="{{year}}"></div><div><label>Term</label><select name="term">{% for t in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if t==term}}>{{t}}</option>{% endfor %}</select></div><div><button>Load</button></div></form><form method="post"><input type="hidden" name="class_name" value="{{cls}}"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="term" value="{{term}}"><table><tr><th>Subject</th><th>Initials</th></tr>{% for s in subjects %}<tr><td>{{s.name}}</td><td><input name="i_{{s.id}}" value="{{initials.get(s.id,'')}}" maxlength="20"></td></tr>{% endfor %}</table><button>Save initials</button></form></section>''',cls=cls,year=year,term=term,subjects=subjects,initials=initials)
+
 def make_pdf(lid, year, term, assessment):
+    with db() as c:
+        level=c.execute("SELECT level FROM learners WHERE id=?",(lid,)).fetchone()
+    if level and level[0]=="O-Level":
+        data=_o_report_data(lid,year,term,assessment)
+        return _make_o_level_pdf(*data,year,term,assessment) if data else None
     from reportlab.lib.pagesizes import A4
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage
     from reportlab.lib import colors
@@ -1577,7 +1787,7 @@ def class_pdf():
     import zipfile
     level = request.args.get('level', 'O-Level'); cls = request.args.get('class_name', academic_options('class')[0]); y = int(request.args.get('year') or date.today().year); term = request.args.get('term', 'TERM 1'); ass = request.args.get('assessment', 'END OF TERM')
     with db() as c:
-        ls = c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=?', (level, cls)).fetchall()
+        ls = c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND (level<>? OR year=?)', (level, cls, 'O-Level', y)).fetchall()
     out = io.BytesIO()
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
         for l in ls:
@@ -1614,7 +1824,7 @@ def teachers():
     with db() as c:
         subs = c.execute("SELECT name FROM subjects WHERE level='A-Level' AND active=1 ORDER BY name").fetchall()
         rows = c.execute('SELECT * FROM teachers5_t2 ORDER BY subject_name').fetchall()
-    body = '''<h1>A-Level teacher initials</h1><section class="panel"><form method="post" class="grid"><div><label>Subject</label><select name="subject">{% for s in subs %}<option>{{s.name}}</option>{% endfor %}</select></div><div><label>Teacher initials</label><input name="initials" maxlength="12" required></div><div style="align-self:end"><button>Save / Update</button></div></form></section><section class="panel"><table><tr><th>Subject</th><th>Initials</th><th></th></tr>{% for r in rows %}<tr><td>{{r.subject_name}}</td><td>{{r.initials}}</td><td><form method="post" action="{{url_for('delete_teacher',tid=r.id)}}"><button class="secondary">Delete</button></form></td></tr>{% endfor %}</table></section>'''
+    body = '''<h1>A-Level teacher initials</h1><div class="actions"><a class="btn" href="{{url_for('o_teacher_initials')}}">O-Level teacher initials</a></div><section class="panel"><form method="post" class="grid"><div><label>Subject</label><select name="subject">{% for s in subs %}<option>{{s.name}}</option>{% endfor %}</select></div><div><label>Teacher initials</label><input name="initials" maxlength="12" required></div><div style="align-self:end"><button>Save / Update</button></div></form></section><section class="panel"><table><tr><th>Subject</th><th>Initials</th><th></th></tr>{% for r in rows %}<tr><td>{{r.subject_name}}</td><td>{{r.initials}}</td><td><form method="post" action="{{url_for('delete_teacher',tid=r.id)}}"><button class="secondary">Delete</button></form></td></tr>{% endfor %}</table></section>'''
     return page('Teacher initials', body, subs=subs, rows=rows)
 
 @app.route('/teachers/<int:tid>/delete', methods=['POST'])
@@ -1729,6 +1939,7 @@ if not os.path.exists(DB_PATH) and os.path.exists(os.path.join(BASE_DIR, 'seesa_
     shutil.copy2(os.path.join(BASE_DIR, 'seesa_reports.db'), DB_PATH)
 
 init_db()
+o_report_init()
 lin_init()
 academic_init()
 with db() as c:
