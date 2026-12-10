@@ -293,21 +293,29 @@ def _filter_stream_subjects(subs, stream_order, selected_ids=None):
             used_ids.add(found['id'])
     return ordered, display_names
 
-def teacher_initials_for(c, level, class_name, year, term):
-    """Get subject assignments for a class and term; keep legacy A-Level defaults."""
+def teacher_initials_for(c, level, class_name, year, term=None):
+    """One assignment per subject, class and year, shared across all terms.
+
+    Keep historical term records intact. Where no annual assignment exists,
+    use the latest stored term for that class/year; annual blanks override
+    all old values. Legacy A-Level defaults remain available as before.
+    """
     result = {}
     if level == 'A-Level':
         for row in c.execute("SELECT s.id, t.initials FROM subjects s JOIN teachers5_t2 t ON lower(trim(s.name))=lower(trim(t.subject_name)) WHERE s.level=?", (level,)):
             result[row['id']] = (row['initials'] or '').strip().upper()
-    # Accept old punctuation variants such as S 1 and S.1; exact class wins.
-    scoped = c.execute("SELECT t.subject_id,t.class_name,t.initials FROM o_report_initials t JOIN subjects s ON s.id=t.subject_id WHERE s.level=? AND t.year=? AND t.term=? ORDER BY t.class_name", (level,year,term)).fetchall()
-    for row in scoped:
-        if row['class_name'] != class_name and o_key(row['class_name']) == o_key(class_name):
-            result[row['subject_id']] = (row['initials'] or '').strip().upper()
-    for row in scoped:
-        if row['class_name'] == class_name:
-            result[row['subject_id']] = (row['initials'] or '').strip().upper()
+    scoped = c.execute("SELECT t.subject_id,t.class_name,t.term,t.initials FROM o_report_initials t JOIN subjects s ON s.id=t.subject_id WHERE s.level=? AND t.year=? AND t.term IN ('TERM 1','TERM 2','TERM 3','ALL TERMS') ORDER BY t.class_name", (level,year)).fetchall()
+    # Apply older terms first and annual values last. Within each period,
+    # exact class spelling takes precedence over punctuation variants.
+    for period in ('TERM 1','TERM 2','TERM 3','ALL TERMS'):
+        for row in scoped:
+            if row['term'] == period and row['class_name'] != class_name and o_key(row['class_name']) == o_key(class_name):
+                result[row['subject_id']] = (row['initials'] or '').strip().upper()
+        for row in scoped:
+            if row['term'] == period and row['class_name'] == class_name:
+                result[row['subject_id']] = (row['initials'] or '').strip().upper()
     return result
+
 
 def report_data(lid, year, term, assessment):
     with db() as c:
@@ -401,7 +409,7 @@ LAYOUT = '''<!doctype html>
 ('import_marks_excel','Import Marks','M12 16V3 M7 8l5-5 5 5 M4 16v5h16v-5','import_marks_excel'),
 ('marks','Marks Entry','M4 17l-1 5 5-1 12-12-4-4z M14 7l4 4','marks'),
 ('reports','Report Cards','M5 3h10l4 4v14H5z M15 3v5h4 M8 12h8 M8 16h8','reports report_preview'),
-('teachers','Teacher Initials','M3 5h18v14H3z M7 9h10 M7 13h6 M9 19v2 M15 19v2','teachers'),
+('teachers','Teacher Initials','M3 5h18v14H3z M7 9h10 M7 13h6 M9 19v2 M15 19v2','teachers o_teacher_initials'),
 ('settings','Settings / Import','M12 2v3 M12 19v3 M2 12h3 M19 12h3 M5 5l2 2 M17 17l2 2 M5 19l2-2 M17 7l2-2 M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0z','settings update_credentials import_grades') ] %}
 <a class="{{'active' if request.endpoint in related.split() else ''}}" {% if request.endpoint in related.split() %}aria-current="page"{% endif %} href="{{url_for(endpoint)}}"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{icon}}"/></svg><span>{{label}}</span></a>{% endfor %}
 <div class="nav-divider"></div><a href="{{url_for('logout')}}"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M10 4H4v16h6 M10 12h11 M17 8l4 4-4 4"/></svg><span>Log out</span></a></nav>
@@ -1241,7 +1249,7 @@ def reports():
     level = request.args.get('level', 'O-Level'); cls = request.args.get('class_name', academic_options('class')[0]); year = int(request.args.get('year') or date.today().year); term = request.args.get('term', 'TERM 1'); assess = request.args.get('assessment', 'END OF TERM')
     with db() as c:
         ls = c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND (level<>? OR year=?) ORDER BY first_name,last_name', (level, cls, 'O-Level', year)).fetchall()
-    body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}</select></div><div style="align-self:end"><span data-auto="load"></span></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a><a class="btn secondary" href="{{url_for('o_teacher_initials' if level=='O-Level' else 'teachers',class_name=cls,year=year,term=term)}}">Teacher initials</a></div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>LIN</th><th>Level</th><th>Class</th><th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.lin or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a>{% if l.level=="O-Level" %} · <a href="{{url_for('o_report_details',lid=l.id,year=year,term=term,assessment=assess)}}">Edit report details</a>{% endif %}</td></tr>{% endfor %}</table></div></section>'''
+    body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}</select></div><div style="align-self:end"><span data-auto="load"></span></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a><a class="btn secondary" href="{{url_for('teachers',level=level,class_name=cls,year=year)}}">Teacher initials</a></div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>LIN</th><th>Level</th><th>Class</th><th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.lin or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a>{% if l.level=="O-Level" %} · <a href="{{url_for('o_report_details',lid=l.id,year=year,term=term,assessment=assess)}}">Edit report details</a>{% endif %}</td></tr>{% endfor %}</table></div></section>'''
     return page('Report Cards', body, level=level, cls=cls, year=year, years=list(range(2026, 2051)), term=term, assess=assess, ls=ls)
 
 def school_address_lines():
@@ -1688,35 +1696,60 @@ def o_report_details(lid):
     _,_,meta=_o_report_data(lid,year,term,assessment)
     return page('O-Level report details','''<h1>O-Level report details</h1><section class="panel"><h3>{{l.first_name}} {{l.last_name}} — {{term}} {{year}} — {{assessment}}</h3><form method="post"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="term" value="{{term}}"><input type="hidden" name="assessment" value="{{assessment}}">{% for k,label in fields %}<label>{{label}}</label>{% if k.endswith('comment') %}<textarea name="{{k}}">{{meta[k]}}</textarea>{% else %}<input name="{{k}}" value="{{meta[k]}}">{% endif %}{% endfor %}<div class="actions"><span data-auto="edit"></span><a class="btn secondary" href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assessment)}}">Preview report</a></div></form></section>''',l=l,year=year,term=term,assessment=assessment,meta=meta,fields=[('result','Result'),('project_work','Project Work'),('fees_balance','Fees balance'),('teacher_comment',"Class Teacher’s Remarks"),('head_comment',"Head Teacher’s Remarks"),('conduct','Discipline / Conduct')])
 
-def teacher_initials_page(level):
-    classes = academic_options('class')
+def teacher_initials_classes(c, level, year):
+    """Use configured classes and actual year/level registrations, without mixing levels."""
+    configured = [r[0] for r in c.execute("SELECT name FROM academic_options WHERE kind='class' ORDER BY name")]
+    actual = [r[0] for r in c.execute("SELECT class_name FROM learners WHERE level=? AND year=? AND trim(class_name)<>'' UNION SELECT class_name FROM assessments WHERE level=? AND year=? AND trim(class_name)<>'' ORDER BY class_name", (level,year,level,year))]
+    allowed = (1,2,3,4) if level=='O-Level' else (5,6)
+    def standard(name):
+        m = re.match(r'^(?:senior|s)[.\s-]*([1-6])(?![0-9])', name.strip(), re.I)
+        return int(m.group(1)) if m else None
+    return sorted(set([x for x in configured if standard(x) in allowed] + [x for x in actual if standard(x) is None or standard(x) in allowed]), key=str.casefold)
+
+
+def teacher_initials_page(legacy_level=None):
+    values = request.form if request.method=='POST' else request.args
+    year = values.get('year', type=int)
+    level = values.get('level','')
+    cls = values.get('class_name','')
+    # Preserve old report links that already identify a complete context.
+    if legacy_level and not level and year and cls:
+        level = legacy_level
+    years = sorted(set(range(2026,2051)) | {date.today().year})
+    if year not in years: year = None
+    if level not in ('O-Level','A-Level'): level = ''
     with db() as c:
-        existing = [r[0] for r in c.execute("SELECT DISTINCT class_name FROM learners WHERE level=? AND trim(class_name)<>'' ORDER BY class_name", (level,))]
-    classes = list(dict.fromkeys(classes + existing))
-    preferred = [x for x in classes if (o_key(x) in ('s1','s2','s3','s4','senior1','senior2','senior3','senior4') if level=='O-Level' else o_key(x) in ('s5','s6','senior5','senior6'))]
-    default = (existing or preferred or classes or ['S.1' if level=='O-Level' else 'S.5'])[0]
-    cls = request.values.get('class_name') or default
-    if cls not in classes: classes.append(cls)
-    year = request.values.get('year',type=int) or date.today().year
-    term = request.values.get('term','TERM 1')
-    if term not in ('TERM 1','TERM 2','TERM 3') or not 1900 <= year <= 2100: abort(400)
-    with db() as c:
-        subjects = c.execute("SELECT id,name FROM subjects WHERE level=? AND active=1 ORDER BY name", (level,)).fetchall()
+        classes = teacher_initials_classes(c,level,year) if year and level else []
+        if cls not in classes: cls = ''
+        ready = bool(year and level and cls)
+        if request.method=='POST' and not ready: abort(400)
+        subjects = c.execute("SELECT id,name FROM subjects WHERE level=? AND active=1 ORDER BY name", (level,)).fetchall() if ready else []
         if request.method=='POST':
             for subject in subjects:
                 key = 'i_'+str(subject['id'])
                 if key not in request.form: continue
                 val = request.form[key].strip().upper()[:20]
-                c.execute('INSERT INTO o_report_initials(subject_id,class_name,year,term,initials) VALUES(?,?,?,?,?) ON CONFLICT(subject_id,class_name,year,term) DO UPDATE SET initials=excluded.initials', (subject['id'],cls,year,term,val))
+                c.execute('INSERT INTO o_report_initials(subject_id,class_name,year,term,initials) VALUES(?,?,?,?,?) ON CONFLICT(subject_id,class_name,year,term) DO UPDATE SET initials=excluded.initials', (subject['id'],cls,year,'ALL TERMS',val))
             flash('Teacher initials saved.')
             if request.headers.get('X-SEESA-Autosave')=='1': return '', 200
-        initials = teacher_initials_for(c,level,cls,year,term)
-    return page(level+' teacher initials','''<h1>{{level}} teacher initials</h1><div class="actions"><a class="btn secondary" href="{{url_for('o_teacher_initials' if level=='A-Level' else 'teachers',year=year,term=term)}}">{{'O-Level' if level=='A-Level' else 'A-Level'}} teacher initials</a><a class="btn secondary" href="{{url_for('reports',level=level,class_name=cls,year=year,term=term)}}">Report cards</a></div><section class="panel"><p class="muted">Enter initials, for example N.M.S. They save automatically and appear on reports for the selected class, year and term. Previously saved A-Level initials are used as defaults until changed for this class and term.</p><form method="get" class="grid"><div><label>Class</label><select name="class_name">{% for x in classes %}<option {{'selected' if x==cls}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term">{% for t in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if t==term}}>{{t}}</option>{% endfor %}</select></div><span data-auto="load"></span></form><form method="post"><input type="hidden" name="class_name" value="{{cls}}"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="term" value="{{term}}"><div class="tablewrap"><table><tr><th>Subject</th><th>Teacher initials</th></tr>{% for s in subjects %}<tr><td>{{s.name}}</td><td><input name="i_{{s.id}}" value="{{initials.get(s.id,'')}}" maxlength="20" style="text-transform:uppercase"></td></tr>{% endfor %}</table></div><span data-auto="edit" data-partial="1"></span></form></section>''',level=level,classes=classes,cls=cls,year=year,years=sorted(set(range(2026,2051))|{year}),term=term,subjects=subjects,initials=initials)
+            return redirect(url_for('teachers',year=year,level=level,class_name=cls))
+        initials = teacher_initials_for(c,level,cls,year) if ready else {}
+    return page('Teacher initials', """<h1>Teacher initials</h1>
+<section class="panel"><h3>Select year, level and class</h3>
+<form id="teacher-filter" method="get" action="{{url_for('teachers')}}" class="grid">
+<div><label for="teacher-year">Year</label><select id="teacher-year" name="year"><option value="">Select year</option>{% for y in years %}<option value="{{y}}" {{'selected' if y==year else ''}}>{{y}}</option>{% endfor %}</select></div>
+<div><label for="teacher-level">Level</label><select id="teacher-level" name="level" {{'disabled' if not year else ''}}><option value="">Select level</option>{% for x in ['O-Level','A-Level'] %}<option value="{{x}}" {{'selected' if x==level else ''}}>{{x}}</option>{% endfor %}</select></div>
+<div><label for="teacher-class">Class</label><select id="teacher-class" name="class_name" {{'disabled' if not year or not level else ''}}><option value="">Select class</option>{% for x in classes %}<option value="{{x}}" {{'selected' if x==cls else ''}}>{{x}}</option>{% endfor %}</select></div>
+<span data-auto="load"></span></form>
+{% if not ready %}<p class="muted">Select the year, level and class to automatically display the subjects and teacher initials.</p>{% if year and level and not classes %}<p class="muted">No classes are configured for this level and year.</p>{% endif %}{% endif %}</section>
+{% if ready %}<section class="panel"><h3>{{level}} — {{cls}} — {{year}} (ALL TERMS)</h3><p class="muted">Enter initials, for example N.M.S. Changes save automatically and apply to all three terms of the selected year and class. Existing term-specific values, where present, use the latest stored term until edited.</p><form method="post" action="{{url_for('teachers')}}"><input type="hidden" name="level" value="{{level}}"><input type="hidden" name="class_name" value="{{cls}}"><input type="hidden" name="year" value="{{year}}"><div class="tablewrap"><table><tr><th>Subject</th><th>Teacher initials</th></tr>{% for s in subjects %}<tr><td>{{s.name}}</td><td><input name="i_{{s.id}}" value="{{initials.get(s.id,'')}}" maxlength="20" style="text-transform:uppercase"></td></tr>{% else %}<tr><td colspan="2">No active subjects for this level.</td></tr>{% endfor %}</table></div><span data-auto="edit" data-partial="1"></span></form><div class="actions"><a class="btn secondary" href="{{url_for('reports',level=level,class_name=cls,year=year)}}">Report cards</a></div></section>{% endif %}
+<script>(function(){const f=document.getElementById('teacher-filter');f.addEventListener('change',function(e){if(e.target.name==='year'){f.elements.level.value='';f.elements.class_name.value='';}else if(e.target.name==='level'){f.elements.class_name.value='';}});})();</script>""", level=level,classes=classes,cls=cls,year=year,years=years,ready=ready,subjects=subjects,initials=initials)
 
 @app.route('/teachers/o-level',methods=['GET','POST'])
 @login_required
 def o_teacher_initials():
     return teacher_initials_page('O-Level')
+
 
 def make_pdf(lid, year, term, assessment):
     with db() as c:
@@ -1944,7 +1977,7 @@ def export_marks():
 @app.route('/teachers', methods=['GET', 'POST'])
 @login_required
 def teachers():
-    return teacher_initials_page('A-Level')
+    return teacher_initials_page()
 
 @app.route('/teachers/<int:tid>/delete', methods=['POST'])
 @login_required
