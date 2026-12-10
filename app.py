@@ -1408,7 +1408,7 @@ def o_report_init():
 
 def o_report_grade(mark):
     if mark is None: return '', ''
-    # The sample's identifier scale is on a three-point scale (mark * 3 / 100).
+    # O-Level percentage bands; a recorded zero remains E and missing marks remain blank.
     for threshold, grade, label in ((80,'A','Exceptional'),(70,'B','Outstanding'),(55,'C','Satisfactory'),(44,'D','Basic'),(0,'E','Elementary')):
         if mark >= threshold: return grade,label
     return '', ''
@@ -1549,7 +1549,7 @@ def _make_o_level_pdf(l, rows, meta, year, term, assessment):
     gx=[96,240,297,439,902]; gy=[1158,1185,1218,1251,1284,1317,1352]
     levels=['Exceptional','Outstanding','Satisfactory','Basic','Elementary']
     descriptors=['Demonstrates an exceptional level of competence by applying knowledge and skills in real life situations creatively.','Demonstrates a high level of competency by applying the acquired knowledge and skills in real life situations.','Demonstrates an adequate level of competency by applying the acquired knowledge and skills in real life situations.','Demonstrates a minimum level of competency by applying the acquired knowledge and skills in real life situations.','Demonstrates below the basic level of competency by applying the acquired knowledge and skills in real life situations.']
-    table=[['Identifier Range','Grade','Achievement Level','Descriptor']]+list(zip(['2.4-3.0','2.1-2.39','1.65-2.09','1.32-1.64','0.1-1.31'],'ABCDE',levels,descriptors))
+    table=[['Identifier Range','Grade','Achievement Level','Descriptor']]+list(zip(['80-100','70-79.9','55-69.9','44-54.9','01-43.9'],'ABCDE',levels,descriptors))
     for x in gx:line(x,gy[0],x,gy[-1],.65)
     for y in gy:line(gx[0],y,gx[-1],y,.65)
     for j,row in enumerate(table):
