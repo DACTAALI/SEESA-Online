@@ -1473,6 +1473,11 @@ def _o_report_data(lid, year, term, assessment):
     _,overall=o_report_grade(avg)
     return l,output,dict(average=avg,position=pos,count=len(roster),overall=overall+' Performance' if overall else '',teacher_comment=comment['teacher_comment'] or comment['class_teacher'] or '' if comment else '',head_comment=comment['head_comment'] or comment['head_teacher'] or '' if comment else '',conduct=comment['conduct'] or '' if comment else '',result=meta['result'] if meta else '',project_work=meta['project_work'] if meta else '',fees_balance=meta['fees_balance'] if meta else '')
 
+def o_report_position_total(class_name, actual_count):
+    # Fixed report denominators; actual class ranking and database counts are unchanged.
+    key = ''.join(ch for ch in str(class_name or '').upper() if ch.isalnum())
+    return {'S1': 140, 'S2': 130, 'S3': 110, 'S4': 120}.get(key, actual_count)
+
 def _make_o_level_pdf(l, rows, meta, year, term, assessment):
     from reportlab.pdfgen import canvas
     from reportlab.lib.pagesizes import A4
@@ -1516,7 +1521,8 @@ def _make_o_level_pdf(l, rows, meta, year, term, assessment):
     txt('Term: '+str(term).replace('TERM','').strip(),610,272,22,'Times-Bold',maxw=120);txt('Year: '+str(year),746,272,22,'Times-Bold')
     txt('Class: '+l['class_name'],98,308,22,'Times-Bold',maxw=130);txt("Learner's ID: "+str(l['lin'] or ''),236,308,21,'Times-Bold',maxw=400)
     p=meta['position']; suffix='th' if p is None or 11<=p%100<=13 else {1:'st',2:'nd',3:'rd'}.get(p%10,'th')
-    txt('Position: '+(f'{p}{suffix} Out Of {meta["count"]}' if p else '—'),922,308,21,'Times-Bold','right',300)
+    display_count = o_report_position_total(l['class_name'], meta['count'])
+    txt('Position: '+(f'{p}{suffix} Out Of {display_count}' if p else '—'),922,308,21,'Times-Bold','right',300)
     xs=[95,295,363,430,493,557,842,927]; top=319; hh=39; bottom=841; rh=(bottom-top-hh)/max(1,len(rows))
     shade(xs[0],top,xs[-1]-xs[0],hh)
     for i,s in enumerate(['SUBJECT','MID\n(X/20)','END\n(X/80)','TOTAL\n(X/100)','GRADE','DESCRIPTOR','TEACHER\nINITIALS']): para(s,xs[i]+5,top,xs[i+1]-xs[i]-10,hh,13 if i==4 else 15,'Times-Bold' if i in (0,5) else 'Helvetica-Bold',i!=0)
