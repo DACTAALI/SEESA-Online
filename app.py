@@ -472,6 +472,8 @@ def report_data(lid, year, term, assessment):
         selected_ids = {r['subject_id'] for r in chosen_rows} if chosen_rows else None
         if l['level'] == 'A-Level':
             selected_ids = a_level_offered_subject_ids(l, subs, selected_ids or set())
+        elif o_junior(l['class_name']):
+            selected_ids = (selected_ids or set()) | {sub['id'] for sub in subs if o_group(sub['name']) in O_CORE}
         all_active_subs=list(subs)
         display_names = {}
         stream = (l['stream'] or '').strip().casefold()
@@ -525,7 +527,7 @@ def report_data(lid, year, term, assessment):
             else:
                 aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?', (l['level'], l['class_name'], year, term, assessment)).fetchone()
                 mr = c.execute('SELECT * FROM marks WHERE learner_id=? AND subject_id=? AND assessment_id=?', (lid, s['id'], aid['id'])).fetchone() if aid else None
-                vals = [mr[f'paper{i}'] for i in range(1, max(1, min(3, int(s['paper_count'] or 1))) + 1) if mr and mr[f'paper{i}'] is not None]
+                vals = [mr[f'paper{i}'] for i in range(1, effective_paper_count(l['level'],l['class_name'],s) + 1) if mr and mr[f'paper{i}'] is not None]
                 total = sum(vals) / len(vals) if vals else None
                 details = []
                 g, d, p = grade_for(l, s['name'], total)
@@ -609,7 +611,7 @@ const states=[], loads=[]; let navigation=false;
 const delay=650, header={'X-SEESA-Autosave':'1','Accept':'application/json'};
 function fields(f){return [...f.elements].filter(e=>e.name&&!e.disabled&&!['hidden','submit','button','reset','file'].includes(e.type)&&!e.readOnly);}
 function valid(st){const f=st.f;if(!f.checkValidity())return false;
- if(f.elements.level&&f.elements.level.value==='O-Level'&&f.querySelector('#o-electives')&&f.querySelectorAll('#o-electives input:checked').length!==2)return false;
+ if(f.elements.level&&f.elements.level.value==='O-Level'&&f.querySelector('#o-electives')&&(['s1','s2','senior1','senior2'].includes(String(f.elements.class_name.value).toLowerCase().replace(/[^a-z0-9]/g,''))?f.querySelectorAll('#o-electives input:checked').length<2:f.querySelectorAll('#o-electives input:checked').length!==2))return false;
  if((st.marker.dataset.principal||f.elements.a_registration_subjects)&& (f.querySelectorAll('[name=principal]:checked').length!==3||!f.elements.subsidiary.value||[...f.querySelectorAll('[name=principal]:checked')].some(x=>x.value===f.elements.subsidiary.value)))return false;
  if(st.mode==='create'&&f.elements.name&&!f.elements.name.value.trim())return false;
  if(f.elements.learner_name&&!f.elements.learner_name.value.trim())return false;
@@ -1024,6 +1026,9 @@ def o_group(name):
     return next((k for k,v in O_CORE.items() if o_key(name) in v), '')
 def o_junior(cls):
     return o_key(cls) in ('s1','s2','senior1','senior2')
+def effective_paper_count(level, cls, subject):
+    return 1 if level == 'O-Level' and o_junior(cls) else max(1, min(3, int(subject['paper_count'] or 1)))
+
 def o_catalog(c):
     return [dict(r, group=o_group(r['name'])) for r in c.execute("SELECT id,name FROM subjects WHERE level='O-Level' AND active=1 ORDER BY name")]
 # Restore the original SEESA elective catalogue only when no elective
@@ -1056,8 +1061,10 @@ def o_choices(c, cls, raw):
     allowed = {r['id'] for r in catalog} - set(core)
     if len(allowed) < 2:
         raise ValueError('Fewer than two active elective subjects are configured. Add or activate subjects in the Subjects menu.')
-    if len(elective)!=2 or len(set(elective))!=2 or not set(elective)<=allowed:
-        raise ValueError('Select exactly two different elective subjects.')
+    if len(elective)!=len(set(elective)) or not set(elective)<=allowed:
+        raise ValueError('Select different valid elective subjects.')
+    if (len(elective)<2 if o_junior(cls) else len(elective)!=2):
+        raise ValueError('Select at least two elective subjects.' if o_junior(cls) else 'Select exactly two elective subjects.')
     return core + elective
 
 def o_save(c,lid,ids):
@@ -1066,17 +1073,23 @@ def o_save(c,lid,ids):
 
 def o_allowed(c,lid,sid):
     rows = c.execute('SELECT subject_id FROM learner_subjects WHERE learner_id=?',(lid,)).fetchall()
+    learner=c.execute('SELECT level,class_name FROM learners WHERE id=?',(lid,)).fetchone()
+    if learner and learner['level']=='O-Level' and o_junior(learner['class_name']):
+        subject=c.execute("SELECT name FROM subjects WHERE id=? AND level='O-Level' AND active=1",(sid,)).fetchone()
+        return bool(subject and (o_group(subject['name']) in O_CORE or sid in {r[0] for r in rows}))
     return not rows or sid in {r[0] for r in rows}
 
-O_PANEL = """<div id="o-choice" style="margin-top:18px"><h3>O-Level subject selection</h3><p>Compulsory subjects are automatically selected. Choose exactly two electives.</p><h4>Compulsory subjects</h4><div class="grid" id="o-core"></div><h4>Elective subjects</h4><div class="grid" id="o-electives"></div><p id="o-catalog-warning" class="muted" role="status" hidden>Fewer than two active elective subjects are configured. Open <a href="{{ url_for('subjects') }}">Subjects</a> to add or activate elective subjects before saving.</p><p id="o-count" class="muted"></p></div>
+O_PANEL = """<div id="o-choice" style="margin-top:18px"><h3>O-Level subject selection</h3><p>Compulsory subjects are automatically selected. <span id="o-elective-help">Choose elective subjects.</span></p><h4>Compulsory subjects</h4><div class="grid" id="o-core"></div><h4>Elective subjects</h4><div class="grid" id="o-electives"></div><p id="o-catalog-warning" class="muted" role="status" hidden>Fewer than two active elective subjects are configured. Open <a href="{{ url_for('subjects') }}">Subjects</a> to add or activate elective subjects before saving.</p><p id="o-count" class="muted"></p></div>
 <script>(function(){
 const panel=document.getElementById('o-choice'), form=panel.closest('form'), level=form.querySelector('[name=level]'), cls=form.querySelector('[name=class_name]');
 const catalog={{ o_subjects|tojson }}, saved=new Set({{ o_saved|tojson }}), core=document.getElementById('o-core'), electives=document.getElementById('o-electives');
 function update(){const enabled=level.value==='O-Level';panel.hidden=!enabled;panel.style.display=enabled?'':'none';core.replaceChildren();electives.replaceChildren();if(!enabled)return;
 const junior=['s1','s2','senior1','senior2'].includes(cls.value.toLowerCase().replace(/[^a-z0-9]/g,''));
-for(const s of catalog){const compulsory=!!s.group&&(junior||!['Physical Education','Entrepreneurship'].includes(s.group));const label=document.createElement('label');label.className='checkboxes';const box=document.createElement('input');box.type='checkbox';box.value=s.id;box.checked=compulsory||saved.has(s.id);box.disabled=compulsory;if(!compulsory){box.name='o_elective';box.addEventListener('change',()=>{if(box.checked&&electives.querySelectorAll('input:checked').length>2){box.checked=false;alert('Select only two elective subjects.');}if(box.checked)saved.add(s.id);else saved.delete(s.id);count();});}label.append(box,document.createTextNode(' '+s.name));(compulsory?core:electives).append(label);}count();}
-function count(){const boxes=Array.from(electives.querySelectorAll('input'));const n=boxes.filter(b=>b.checked).length;document.getElementById('o-count').textContent=n+' / 2 electives selected';document.getElementById('o-catalog-warning').hidden=boxes.length>=2;for(const b of boxes)b.disabled=n>=2&&!b.checked;}
-level.addEventListener('change',update);cls.addEventListener('change',update);form.addEventListener('submit',e=>{if(level.value==='O-Level'&&electives.querySelectorAll('input:checked').length!==2){e.preventDefault();alert('Select exactly two elective subjects.');}});update();})();</script>"""
+document.getElementById('o-elective-help').textContent=junior?'Choose at least two electives; more may be selected. Each subject has one paper.':'Choose exactly two electives.';
+for(const s of catalog){const compulsory=!!s.group&&(junior||!['Physical Education','Entrepreneurship'].includes(s.group));const label=document.createElement('label');label.className='checkboxes';const box=document.createElement('input');box.type='checkbox';box.value=s.id;box.checked=compulsory||saved.has(s.id);box.disabled=compulsory;if(!compulsory){box.name='o_elective';box.addEventListener('change',()=>{if(!isJunior()&&box.checked&&electives.querySelectorAll('input:checked').length>2){box.checked=false;alert('Select only two elective subjects.');}if(box.checked)saved.add(s.id);else saved.delete(s.id);count();});}label.append(box,document.createTextNode(' '+s.name));(compulsory?core:electives).append(label);}count();}
+function isJunior(){return ['s1','s2','senior1','senior2'].includes(cls.value.toLowerCase().replace(/[^a-z0-9]/g,''));}
+function count(){const boxes=Array.from(electives.querySelectorAll('input'));const n=boxes.filter(b=>b.checked).length;document.getElementById('o-count').textContent=isJunior()?n+' electives selected — '+(core.querySelectorAll('input:checked').length+n)+' total subjects (minimum 2 electives)':n+' / 2 electives selected';document.getElementById('o-catalog-warning').hidden=boxes.length>=2;for(const b of boxes)b.disabled=!isJunior()&&n>=2&&!b.checked;}
+level.addEventListener('change',update);cls.addEventListener('change',update);form.addEventListener('submit',e=>{if(level.value==='O-Level'&&(isJunior()?electives.querySelectorAll('input:checked').length<2:electives.querySelectorAll('input:checked').length!==2)){e.preventDefault();alert(isJunior()?'Select at least two elective subjects.':'Select exactly two elective subjects.');}});update();})();</script>"""
 
 A_GP_KEYS = {'gp','generalpaper'}
 A_MATH_KEYS = {'submath','submaths','submathematics','subsidiarymath','subsidiarymaths','subsidiarymathematics'}
@@ -1422,6 +1435,8 @@ def import_learners():
                     c.execute('UPDATE learners SET ' + ','.join(k + '=?' for k in vals) + ' WHERE id=?', (*vals.values(), found['id'])); upd += 1
                 else:
                     cur=c.execute('INSERT INTO learners(' + ','.join(vals) + ') VALUES(' + ','.join('?' for _ in vals) + ')', tuple(vals.values())); ins += 1
+                if level=='O-Level' and o_junior(cls) and not found:
+                    o_save(c,cur.lastrowid,[r['id'] for r in o_catalog(c) if r['group'] in O_CORE])
                 if level=='A-Level':
                     lid=found['id'] if found else cur.lastrowid
                     if refresh_registered_a_subjects(c,lid) is None:
@@ -1474,7 +1489,7 @@ def subjects():
         return redirect(url_for('subjects'))
     with db() as c:
         rows = c.execute('SELECT * FROM subjects ORDER BY level,name').fetchall()
-    body = '''<h1>Subject setup</h1><section class="panel"><form method="post" class="grid"><div><label>Level</label><select name="level"><option>O-Level</option><option>A-Level</option></select></div><div><label>Subject code</label><input name="code"></div><div><label>Subject name</label><input name="name" required></div><div><label>Number of papers</label><select name="paper_count"><option>1</option><option>2</option><option>3</option></select></div><div style="align-self:end"><span data-auto="create"></span></div></form></section><section class="panel"><div class="tablewrap"><table><tr><th>Level</th><th>Code</th><th>Subject</th><th>Papers</th><th>Status</th><th></th></tr>{% for s in rows %}<tr><td>{{s.level}}</td><td>{{s.code}}</td><td>{{s.name}}</td><td>{{s.paper_count}}</td><td>{{'Active' if s.active else 'Inactive'}}</td><td><form method="post" action="{{url_for('toggle_subject',sid=s.id)}}"><button class="secondary">{{'Deactivate' if s.active else 'Activate'}}</button></form></td></tr>{% endfor %}</table></div></section>'''
+    body = '''<h1>Subject setup</h1><p class="muted">S.1 and S.2 take every active O-Level subject, with exactly one paper each. The configured paper count applies to other classes.</p><section class="panel"><form method="post" class="grid"><div><label>Level</label><select name="level"><option>O-Level</option><option>A-Level</option></select></div><div><label>Subject code</label><input name="code"></div><div><label>Subject name</label><input name="name" required></div><div><label>Number of papers</label><select name="paper_count"><option>1</option><option>2</option><option>3</option></select></div><div style="align-self:end"><span data-auto="create"></span></div></form></section><section class="panel"><div class="tablewrap"><table><tr><th>Level</th><th>Code</th><th>Subject</th><th>Papers</th><th>Status</th><th></th></tr>{% for s in rows %}<tr><td>{{s.level}}</td><td>{{s.code}}</td><td>{{s.name}}</td><td>{{s.paper_count}}</td><td>{{'Active' if s.active else 'Inactive'}}</td><td><form method="post" action="{{url_for('toggle_subject',sid=s.id)}}"><button class="secondary">{{'Deactivate' if s.active else 'Activate'}}</button></form></td></tr>{% endfor %}</table></div></section>'''
     return page('Subjects', body, rows=rows)
 
 @app.route('/subjects/<int:sid>/toggle', methods=['POST'])
@@ -1549,11 +1564,12 @@ def import_marks_excel():
                     ws.calculate_dimension(force=True)
                 rows = ws.iter_rows(values_only=True)
                 headers = [str(v or '').strip().upper() for v in next(rows, ())]
-                required = ['SUBJECT', 'PAPER 1', 'PAPER 2', 'PAPER 3']
+                junior = level=='O-Level' and o_junior(cls)
+                required = ['SUBJECT', 'PAPER 1'] if junior else ['SUBJECT', 'PAPER 1', 'PAPER 2', 'PAPER 3']
                 if any(headers.count(h) != 1 for h in required):
                     raise ValueError('Use the template headings exactly as provided.')
                 pos = {h: headers.index(h) for h in required}
-                for h in ('LEARNER NAME','LEARNER ID','LIN'):
+                for h in ('LEARNER NAME','LEARNER ID','LIN','PAPER 2','PAPER 3'):
                     if headers.count(h)>1: raise ValueError('Duplicate column: '+h)
                     if h in headers: pos[h]=headers.index(h)
                 if not set(pos)&{'LEARNER ID','LEARNER NAME','LIN'}: raise ValueError('Include LIN, Learner ID or Learner Name.')
@@ -1602,7 +1618,7 @@ def import_marks_excel():
                             for i in range(1, 4):
                                 v = value(row, 'PAPER ' + str(i))
                                 if v is None or str(v).strip() == '': vals.append(None); continue
-                                if i > int(s['paper_count'] or 1): raise ValueError('Mark supplied for a paper not configured for this subject.')
+                                if i > effective_paper_count(level, cls, s): raise ValueError('Mark supplied for a paper not configured for this class and subject.')
                                 if level=='O-Level' and str(v).strip().upper() in ('ABS','ABSENT'):
                                     vals.append('ABS'); continue
                                 if isinstance(v, bool): raise ValueError('Marks must be numbers.')
@@ -1665,7 +1681,8 @@ def marks_import_template():
     year = request.args.get('year', default=selected_academic_year(), type=int)
     if level not in ('O-Level','A-Level') or cls not in classes_for_level(level) or year not in range(2026,2051): abort(400)
     wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'Marks'
-    ws.append(['LEARNER ID','LEARNER NAME','SUBJECT','PAPER 1','PAPER 2','PAPER 3','LIN'])
+    junior = level=='O-Level' and o_junior(cls)
+    ws.append(['LEARNER ID','LEARNER NAME','SUBJECT','PAPER 1','LIN'] if junior else ['LEARNER ID','LEARNER NAME','SUBJECT','PAPER 1','PAPER 2','PAPER 3','LIN'])
     with db() as c:
         learners = c.execute('SELECT id,first_name,last_name,lin FROM learners WHERE active=1 AND level=? AND class_name=? AND year=? ORDER BY first_name,last_name',(level,cls,year)).fetchall()
         subjects = c.execute('SELECT id,name FROM subjects WHERE active=1 AND level=? ORDER BY name',(level,)).fetchall()
@@ -1674,9 +1691,10 @@ def marks_import_template():
             processing_step(5+int(85*i/max(1,len(learners))),"Preparing Excel template")
             for s in subjects:
                 if l['id'] not in eligible[s['id']]: continue
-                ws.append([l['id'],(l['first_name']+' '+(l['last_name'] or '')).strip(),s['name'],None,None,None,l['lin'] or ''])
+                row=[l['id'],(l['first_name']+' '+(l['last_name'] or '')).strip(),s['name'],None]
+                ws.append(row+([l['lin'] or ''] if junior else [None,None,l['lin'] or '']))
     for cell in ws[1]: cell.font=Font(bold=True,color='FFFFFF'); cell.fill=PatternFill('solid',fgColor='112E50')
-    for col,w in zip('ABCDEFG',[16,34,32,14,14,14,18]): ws.column_dimensions[col].width=w
+    for col,w in zip('ABCDE' if junior else 'ABCDEFG',[16,34,32,14,18] if junior else [16,34,32,14,14,14,18]): ws.column_dimensions[col].width=w
     ws.freeze_panes='D2'; ws.auto_filter.ref=ws.dimensions
     out=io.BytesIO(); wb.save(out); out.seek(0)
     return send_file(out,as_attachment=True,download_name='SEESA_Marks_Template.xlsx',mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
@@ -1686,6 +1704,8 @@ def marks_entry_learners(c, level, cls, year, subject):
     """Only explicitly enrolled learners, or compulsory subjects for legacy records."""
     if subject is None:
         return []
+    if level=='O-Level' and o_junior(cls) and o_group(subject['name']) in O_CORE:
+        return c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND year=? ORDER BY first_name COLLATE NOCASE,last_name COLLATE NOCASE,id',(level,cls,year)).fetchall()
     group = o_group(subject['name']) if level == 'O-Level' else ''
     required = list(O_CORE) if o_junior(cls) else list(O_CORE)[:7]
     compulsory = group in required if level == 'O-Level' else o_key(subject['name']) in ('gp', 'generalpaper')
@@ -1719,6 +1739,8 @@ def marks():
         if selected is None and subs:
             selected = subs[0]
             sid = str(selected['id'])
+        if selected is not None:
+            selected = dict(selected, paper_count=effective_paper_count(level,cls,selected))
 
     if request.method == 'POST':
         if not selected or str(request.form.get('subject_id')) != str(selected['id']):
@@ -1736,7 +1758,7 @@ def marks():
                 current_subject = c.execute('SELECT * FROM subjects WHERE id=? AND level=? AND active=1', (selected['id'],level)).fetchone()
                 eligible = marks_entry_learners(c, level, cls, year, current_subject)
                 permitted = {l['id'] for l in eligible}
-                count = max(1, min(3, int(current_subject['paper_count'] or 1))) if current_subject else 0
+                count = effective_paper_count(level,cls,current_subject) if current_subject else 0
                 pending = {}
                 for key in request.form:
                     if not key.startswith('m_'): continue
@@ -1828,7 +1850,7 @@ def marks():
       <input type="hidden" name="subject_id" value="{{selected.id}}">
       <section class="panel">
         <h3>{{selected.name}} — {{level}} {{cls}}</h3>
-        <p class="muted">{{ls|length}} learner(s) offering this subject in {{year}}. For electives and A-Level subject choices, register each learner’s subjects under Learners first.</p>
+        <p class="muted">{{ls|length}} learner(s) offering this subject in {{year}}. {% if level=='O-Level' and cls in ('S.1','S.2') %}Each subject has one paper. Electives appear only for learners registered to offer them.{% else %}For electives and A-Level subject choices, register each learner’s subjects under Learners first.{% endif %}</p>
         {% if level=='O-Level' %}<p class="muted">Enter a mark from 0 to 100. Blank required marks (or ABS) count as absence for the overall result.</p>{% endif %}
         <div class="tablewrap"><table>
           <tr><th>Learner</th>{% for i in range(1,selected.paper_count+1) %}<th>Paper {{i}}</th>{% endfor %}</tr>
@@ -2266,9 +2288,9 @@ def o_report_grade(mark):
         if mark >= threshold: return grade,label
     return '', ''
 
-def o_subject_absent(sid, byid, scores, absences, lid, sets):
+def o_subject_absent(sid, byid, scores, absences, lid, sets, class_name='S.3'):
     """Missing required papers and legacy explicit ABS entries mean absence."""
-    count = max(1, min(3, int(byid[sid]['paper_count'] or 1)))
+    count = effective_paper_count('O-Level',class_name,byid[sid])
     for a in sets:
         row = scores.get((lid,sid,a))
         if any((lid,sid,a,p) in absences or row is None or row['paper'+str(p)] is None
@@ -2279,20 +2301,21 @@ def o_subject_absent(sid, byid, scores, absences, lid, sets):
 
 def o_overall_result(ids, required, byid, scores, absences, lid, assessment, class_name, values):
     """Subject-only O-Level result. Absence takes priority over curriculum checks.
-    S.1/S.2 require 11 subjects and S.3/S.4 require 9 subjects.
+    S.1/S.2 require the nine core subjects and at least two electives, with no elective maximum; S.3/S.4 require 9 subjects.
     End-of-term subject grades retain the existing MID TERM 20% / END OF TERM 80% calculation.
     """
+    junior = o_junior(class_name)
     ids = set(ids) & byid.keys()
     sets = ('MID TERM','END OF TERM') if assessment=='END OF TERM' else (assessment,)
     if not ids:
         return '4'
-    if any(o_subject_absent(sid, byid, scores, absences, lid, sets) for sid in ids):
+    if any(o_subject_absent(sid, byid, scores, absences, lid, sets, class_name) for sid in ids):
         return '4'
-    expected = 11 if o_junior(class_name) else 9
+    expected = len(ids) if junior else 9
     groups = {o_group(byid[sid]['name']) for sid in ids}
     distinct = {o_group(byid[sid]['name']) or o_key(byid[sid]['name']) for sid in ids}
     electives = distinct - required
-    if len(ids) != expected or len(distinct) != expected or not required <= groups or len(electives) != 2:
+    if len(ids) != expected or len(distinct) != expected or not required <= groups or (len(electives)<2 if junior else len(electives)!=2):
         return '2'
     grades = [o_report_grade(values(lid,sid)[2])[0] for sid in ids]
     if any(g not in ('A','B','C','D','E') for g in grades): return '4'
@@ -2367,9 +2390,19 @@ def sync_annual_promotions(cls, year, term, assessment):
                         candidates=[r['id'] for r in catalogue if r['group']==group]
                         if len(candidates)==1: core.extend(candidates)
                     electives=[r['id'] for r in catalogue if r['id'] in source_ids and r['group'] not in previous_required and r['group'] not in target_required]
-                    o_save(c,new_id,core+(electives if len(electives)<=2 else []))
-                    if len(core)!=len(target_required) or len(electives)!=2:
-                        notices.append(name+': review next-year subject selection.')
+                    if o_junior(target):
+                        o_save(c,new_id,core+electives)
+                        if len(core)!=len(target_required) or len(electives)<2:
+                            notices.append(name+': review next-year subject selection.')
+                    elif o_junior(cls):
+                        # Preserve two selected electives only when the choice is unambiguous.
+                        o_save(c,new_id,core+(electives if len(electives)==2 else []))
+                        if len(electives)!=2 or len(core)!=len(target_required):
+                            notices.append(name+': select two S.3 electives in the new academic year.')
+                    else:
+                        o_save(c,new_id,core+(electives if len(electives)<=2 else []))
+                        if len(core)!=len(target_required) or len(electives)!=2:
+                            notices.append(name+': review next-year subject selection.')
             c.execute('INSERT INTO annual_promotion_log VALUES(?,?,?,?,?,?,?)',(lid,year,next_year,target,result,new_id,datetime.now().isoformat(timespec='seconds')))
     return notices
 
@@ -2409,13 +2442,16 @@ def _o_report_data(lid, year, term, assessment, results_only=False, class_cache=
         for (i,sid,period),v in scores.items():
             if i in historical and any(v[f'paper{p}'] is not None for p in (1,2,3)):
                 historical[i].add(sid)
-        offered_ids={i:ids | core_ids | (historical[i] if not ids else set()) for i,ids in chosen.items()}
+        if o_junior(cls):
+            offered_ids={i:ids | core_ids for i,ids in chosen.items()}
+        else:
+            offered_ids={i:ids | core_ids | (historical[i] if not ids else set()) for i,ids in chosen.items()}
         if class_cache is not None: class_cache[offered_key]=offered_ids
     def offered(i): return offered_ids[i]
     def mark(i,sid,a):
         r=scores.get((i,sid,a)); s=byid.get(sid)
         if not r or not s: return None
-        vals=[float(r[f'paper{p}']) for p in range(1,max(1,min(3,int(s['paper_count'] or 1)))+1) if r[f'paper{p}'] is not None]
+        vals=[float(r[f'paper{p}']) for p in range(1,effective_paper_count('O-Level',cls,s)+1) if r[f'paper{p}'] is not None]
         return sum(vals)/len(vals) if vals else None
     def values(i,sid):
         if assessment=='END OF TERM':
@@ -2425,7 +2461,7 @@ def _o_report_data(lid, year, term, assessment, results_only=False, class_cache=
         v=mark(i,sid,assessment)
         return (v*.2 if v is not None and assessment=='MID TERM' else None),None,v
     def result(i):
-        return o_overall_result(chosen[i] or offered(i), required, byid, scores, absences, i, assessment, cls, values)
+        return o_overall_result(offered(i) if o_junior(cls) else chosen[i] or offered(i), required, byid, scores, absences, i, assessment, cls, values)
     if results_only:
         return {r['id']:result(r['id']) for r in roster}
     def average(i):
@@ -2453,7 +2489,7 @@ def _o_report_data(lid, year, term, assessment, results_only=False, class_cache=
     for code,name,sid in rows:
         if sid not in ids: output.append((code,name,None,None,None,'','','')); continue
         mid,end,total=values(lid,sid); grade,desc=o_report_grade(total)
-        if o_subject_absent(sid, byid, scores, absences, lid, sets):
+        if o_subject_absent(sid, byid, scores, absences, lid, sets, cls):
             grade,desc='','Missed Assessment'
         elif total is None: desc=''
         output.append((code,name,mid,end,total,grade,desc,initials.get(sid,'')))
@@ -3123,7 +3159,9 @@ def export_marks():
     aid = ensure_assessment(level, cls, y, term, ass)
     out = io.StringIO()
     w = csv.writer(out)
-    w.writerow(['Admission No.', 'Index No.', 'Learner', 'Subject', 'Paper 1', 'Paper 2', 'Paper 3','LIN','PLE Year','PLE Index Number'] + (['RESULT'] if level=='O-Level' else []))
+    junior=level=='O-Level' and o_junior(cls)
+    paper_columns=['Paper 1'] if junior else ['Paper 1','Paper 2','Paper 3']
+    w.writerow(['Admission No.', 'Index No.', 'Learner', 'Subject', *paper_columns,'LIN','PLE Year','PLE Index Number'] + (['RESULT'] if level=='O-Level' else []))
     with db() as c:
         learners=c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND year=?',(level,cls,y)).fetchall()
         results=_o_report_data(learners[0]['id'],y,term,ass,results_only=True) if level=='O-Level' and learners else {}
@@ -3134,9 +3172,9 @@ def export_marks():
             required = set(O_CORE if o_junior(cls) else list(O_CORE)[:7])
             for s in c.execute('SELECT * FROM subjects WHERE level=? AND active=1', (level,)):
                 m = c.execute('SELECT * FROM marks WHERE learner_id=? AND subject_id=? AND assessment_id=?', (l['id'], s['id'], aid)).fetchone()
-                offered = level=='O-Level' and (s['id'] in registered or (not registered and o_group(s['name']) in required))
-                if m or offered:
-                    papers=['ABS' if (l['id'],s['id'],i) in absences else (m['paper'+str(i)] if m else None) for i in (1,2,3)]
+                offered = level=='O-Level' and (s['id'] in registered or ((junior or not registered) and o_group(s['name']) in required))
+                if offered or (m and not junior):
+                    papers=['ABS' if (l['id'],s['id'],i) in absences else (m['paper'+str(i)] if m else None) for i in ((1,) if junior else (1,2,3))]
                     w.writerow([l['admission_no'], l['index_no'], l['first_name'] + ' ' + l['last_name'], s['name'], *papers,l['lin'],l['ple_year'],l['ple_index_no']] + ([results.get(l['id'],'')] if level=='O-Level' else []))
     return Response('\ufeff' + out.getvalue(), mimetype='text/csv', headers={'Content-Disposition': f'attachment; filename={cls}_{term}_{y}_marks.csv'})
 
