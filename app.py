@@ -263,8 +263,16 @@ def uneb_result(subject, marks):
 
 def grade_for(learner, subject, mark):
     if mark is None: return ('', '', None)
+    combo=(learner['combination'] or '').strip().upper()
+    equivalents={combo}
+    if learner['level']=='A-Level':
+        from itertools import permutations
+        match=re.fullmatch(r'([A-Z]{3})(/.*)?',combo)
+        if match:
+            equivalents.update(''.join(p)+(match.group(2) or '') for p in permutations(match.group(1)))
+    placeholders=','.join('?' for _ in equivalents)
     with db() as c:
-        rules = c.execute("""SELECT * FROM grade_rules WHERE level=? AND min_mark<=? AND (subject='' OR UPPER(subject)=?) AND (combination='' OR UPPER(combination)=?) ORDER BY (subject<>'') DESC,(combination<>'') DESC,priority DESC,min_mark DESC""", (learner['level'], mark, subject.strip().upper(), (learner['combination'] or '').strip().upper())).fetchall()
+        rules = c.execute(f"""SELECT * FROM grade_rules WHERE level=? AND min_mark<=? AND (subject='' OR UPPER(subject)=?) AND (combination='' OR UPPER(combination) IN ({placeholders})) ORDER BY (subject<>'') DESC,(combination<>'') DESC,(UPPER(combination)=?) DESC,priority DESC,min_mark DESC""", (learner['level'], mark, subject.strip().upper(), *sorted(equivalents), combo)).fetchall()
     if rules:
         r = rules[0]
         return r['grade'], r['description'], r['points']
@@ -333,7 +341,7 @@ def a_level_offered_subject_ids(learner, subjects, chosen_ids):
         'D': ('christianreligiouseducation','cre','divinity'),
         'I': ('islamicreligiouseducation','ire'), 'L': ('literatureinenglish','literature','luganda'),
         'A': ('agriculture','agriculturalscience','fineart','art'),
-        'E': ('economics','entrepreneurship'), 'F': ('fineart','art'),
+        'E': ('economics','entrepreneurship'), 'F': ('fineart','art','foodandnutrition','foodnutrition','foodsandnutrition','foodsnutrition'),
         'U': ('luganda',), 'T': ('entrepreneurship',),
     }
     # Do not guess ambiguous elective letters. The explicit subject selection
@@ -365,6 +373,7 @@ def report_data(lid, year, term, assessment):
         selected_ids = {r['subject_id'] for r in chosen_rows} if chosen_rows else None
         if l['level'] == 'A-Level':
             selected_ids = a_level_offered_subject_ids(l, subs, selected_ids or set())
+        all_active_subs=list(subs)
         display_names = {}
         stream = (l['stream'] or '').strip().casefold()
         if l['level'] == 'A-Level' and stream == 'arts':
@@ -374,6 +383,9 @@ def report_data(lid, year, term, assessment):
         elif selected_ids is not None:
             subs = [s for s in subs if s['id'] in selected_ids]
 
+        if l['level']=='A-Level' and selected_ids:
+            included={x['id'] for x in subs}
+            subs += [x for x in all_active_subs if x['id'] in selected_ids and x['id'] not in included]
         rows = []
         assigned_initials = teacher_initials_for(c, l['level'], l['class_name'], year, term)
         for s in subs:
@@ -472,7 +484,7 @@ const delay=650, header={'X-SEESA-Autosave':'1','Accept':'application/json'};
 function fields(f){return [...f.elements].filter(e=>e.name&&!e.disabled&&!['hidden','submit','button','reset','file'].includes(e.type)&&!e.readOnly);}
 function valid(st){const f=st.f;if(!f.checkValidity())return false;
  if(f.elements.level&&f.elements.level.value==='O-Level'&&f.querySelector('#o-electives')&&f.querySelectorAll('#o-electives input:checked').length!==2)return false;
- if(st.marker.dataset.principal&& (f.querySelectorAll('[name=principal]:checked').length!==3||!f.elements.subsidiary.value||[...f.querySelectorAll('[name=principal]:checked')].some(x=>x.value===f.elements.subsidiary.value)))return false;
+ if((st.marker.dataset.principal||f.elements.a_registration_subjects)&& (f.querySelectorAll('[name=principal]:checked').length!==3||!f.elements.subsidiary.value||[...f.querySelectorAll('[name=principal]:checked')].some(x=>x.value===f.elements.subsidiary.value)))return false;
  if(st.mode==='create'&&f.elements.name&&!f.elements.name.value.trim())return false;
  if(f.elements.learner_name&&!f.elements.learner_name.value.trim())return false;
  return true;}
@@ -732,6 +744,7 @@ def infer_a_stream(combination, principal_names=(), previous=''):
             key = stream_subject_key(n)
             codes = {str(n).strip()[0].upper()} if str(n).strip() else set()
             if key in ('fineart','art'): codes.update('AF')
+            if key in ('economics','entrepreneurship'): codes.add('E')
             if key in ('agriculture','agriculturalscience'): codes.add('A')
             if key in ('foodandnutrition','foodnutrition','foodsandnutrition','foodsnutrition'): codes.update('FN')
             if key in ('christianreligiouseducation','cre','divinity'): codes.add('D')
@@ -837,6 +850,155 @@ for(const s of catalog){const compulsory=!!s.group&&(junior||!['Physical Educati
 function count(){const boxes=Array.from(electives.querySelectorAll('input'));const n=boxes.filter(b=>b.checked).length;document.getElementById('o-count').textContent=n+' / 2 electives selected';document.getElementById('o-catalog-warning').hidden=boxes.length>=2;for(const b of boxes)b.disabled=n>=2&&!b.checked;}
 level.addEventListener('change',update);cls.addEventListener('change',update);form.addEventListener('submit',e=>{if(level.value==='O-Level'&&electives.querySelectorAll('input:checked').length!==2){e.preventDefault();alert('Select exactly two elective subjects.');}});update();})();</script>"""
 
+A_GP_KEYS = {'gp','generalpaper'}
+A_MATH_KEYS = {'submath','submaths','submathematics','subsidiarymath','subsidiarymaths','subsidiarymathematics'}
+A_ICT_KEYS = {'ict','subict','subsidiaryict','subsidiaryinformationandcommunicationtechnology'}
+
+A_SUB_MATH_PRINCIPAL_KEYS = {'math','maths','mathematics','mathematicsprincipal','principlemathematics','principalmathematics','economics'}
+
+def a_subject_letter(name):
+    key=stream_subject_key(name)
+    if key in ('christianreligiouseducation','cre','divinity'): return 'D'
+    if key in ('fineart','art'): return 'A'
+    return name.strip()[0].upper()
+
+def a_order_role(name):
+    key=stream_subject_key(name)
+    if key in A_SUB_MATH_PRINCIPAL_KEYS-{'economics'}: return 'M'
+    return {'physics':'P','chemistry':'C','biology':'B','history':'H','geography':'G','economics':'E','entrepreneurship':'T'}.get(key,'')
+
+def a_order_principals(items, science):
+    """Canonical ordering; conflict precedence is shared with the browser preview."""
+    from itertools import permutations
+    items=sorted(items,key=lambda x:(x['name'].casefold(),x['id']))
+    if len(items)!=3: return items
+    roles={x['order_role'] for x in items}
+    if science:
+        # Physics keeps first place. With Physics, Biology moves to the end.
+        # Mathematics + Geography overrides the usual Mathematics-last rule.
+        math_geo={'M','G'} <= roles
+        physics_bio={'P','B'} <= roles
+        preferences=[('P',0)]
+        if math_geo: preferences.extend([('G',2),('M',0)])
+        if physics_bio: preferences.append(('B',2))
+        preferences.extend([('C',1)])
+        if not math_geo: preferences.append(('M',2))
+        if not physics_bio: preferences.append(('B',0))
+    else:
+        preferences=[('H',0)]+([] if 'H' in roles else [('G',0)])
+    preferences += [('E',1),('T',1)]
+    def score(order):
+        pos={x['order_role']:i for i,x in enumerate(order) if x['order_role']}
+        return tuple(abs(pos[r]-slot) if r in pos else 0 for r,slot in preferences)
+    return list(min(permutations(items),key=score))
+
+def a_catalog(c):
+    groups = {'principal':[], 'subsidiary':[], 'gp':[]}
+    for row in c.execute("SELECT id,name FROM subjects WHERE level='A-Level' AND active=1 ORDER BY name COLLATE NOCASE"):
+        key=stream_subject_key(row['name'])
+        group='gp' if key in A_GP_KEYS else 'subsidiary' if key in A_MATH_KEYS | A_ICT_KEYS else 'principal'
+        groups[group].append(dict(row,letter=a_subject_letter(row['name']),science=key in SCIENCE_STREAM_KEYS,order_role=a_order_role(row['name']),sub_math=key in A_SUB_MATH_PRINCIPAL_KEYS,suffix='SUB MATH' if key in A_MATH_KEYS else 'SUB ICT'))
+    return groups
+
+A_SCIENCE_COMPATIBLE_ARTS = {'G','E','T'}
+
+def a_principal_selection_allowed(items):
+    """Science principals may coexist only with sciences, Geography, Economics or Entrepreneurship."""
+    return not any(x['science'] for x in items) or all(x['science'] or x['order_role'] in A_SCIENCE_COMPATIBLE_ARTS for x in items)
+
+def a_choices(c, raw, sub=None, *, enforce_compatibility=True):
+    # Ignore client-supplied subsidiary; the rule is enforced in the database write path.
+    catalog=a_catalog(c)
+    try:
+        ids=[int(x) for x in raw]
+    except (ValueError,TypeError):
+        raise ValueError('Choose three principal subjects.')
+    principals={x['id']:x for x in catalog['principal']}
+    if len(ids)!=3 or len(set(ids))!=3 or not set(ids)<=principals.keys():
+        raise ValueError('Choose exactly three different active A-Level principal subjects.')
+    if enforce_compatibility and not a_principal_selection_allowed([principals[x] for x in ids]):
+        raise ValueError('Science subjects can only be combined with other sciences, Geography, Economics or Entrepreneurship. Remove incompatible subjects.')
+    suffix='SUB MATH' if any(principals[x]['sub_math'] for x in ids) else 'SUB ICT'
+    matches=[x for x in catalog['subsidiary'] if x['suffix']==suffix]
+    if not matches:
+        raise ValueError('Activate '+suffix+' in Subjects before registering A-Level learners.')
+    if not catalog['gp']:
+        raise ValueError('Activate General Paper in Subjects before registering A-Level learners.')
+    subsidiary=matches[0]['id']
+    gp=catalog['gp'][0]['id']
+    stream='Sciences' if any(principals[x]['science'] for x in ids) else 'Arts'
+    ids=[x['id'] for x in a_order_principals([principals[x] for x in ids],stream=='Sciences')]
+    combo=''.join(principals[x]['letter'] for x in ids)+'/'+suffix
+    return ids,subsidiary,gp,combo,stream
+
+def a_save(c,lid,selection):
+    ids,subsidiary,gp,combo,stream=selection
+    c.execute('DELETE FROM learner_subjects WHERE learner_id=?',(lid,))
+    c.executemany("INSERT INTO learner_subjects VALUES(?,?,'principal')",[(lid,x) for x in ids])
+    c.executemany("INSERT INTO learner_subjects VALUES(?,?,'subsidiary')",[(lid,subsidiary),(lid,gp)])
+    c.execute('UPDATE learners SET combination=?,stream=? WHERE id=?',(combo,stream,lid))
+    return stream
+
+def refresh_registered_a_subjects(c,lid):
+    learner=c.execute("SELECT combination,stream FROM learners WHERE id=? AND level='A-Level'",(lid,)).fetchone()
+    if not learner: return None
+    rows=c.execute("SELECT s.id,s.name FROM learner_subjects ls JOIN subjects s ON s.id=ls.subject_id WHERE ls.learner_id=? AND ls.subject_type='principal' AND s.level='A-Level' ORDER BY s.name COLLATE NOCASE",(lid,)).fetchall()
+    if len(rows)!=3: return None
+    try: selection=a_choices(c,[r['id'] for r in rows],enforce_compatibility=False)
+    except ValueError: return None
+    ids,sub,gp,combo,stream=selection
+    # Only replace subject assignments, never delete historical marks.
+    expected=set([(i,'principal') for i in ids]+[(sub,'subsidiary'),(gp,'subsidiary')])
+    saved={tuple(r) for r in c.execute('SELECT subject_id,subject_type FROM learner_subjects WHERE learner_id=?',(lid,))}
+    if saved!=expected or learner['combination']!=combo or learner['stream']!=stream:
+        a_save(c,lid,selection)
+    return stream
+
+def reorder_legacy_a_combination(c,lid):
+    row=c.execute("SELECT combination,stream FROM learners WHERE id=? AND level='A-Level'",(lid,)).fetchone()
+    if not row or row['stream'] not in ('Sciences','Arts'): return
+    # Explicit selections always win; do not reinterpret incomplete selections.
+    if c.execute("SELECT 1 FROM learner_subjects WHERE learner_id=? AND subject_type='principal' LIMIT 1",(lid,)).fetchone(): return
+    raw=str(row['combination'] or '').strip()
+    match=re.fullmatch(r'([A-Z]{3})(\s*/.*)?',raw.upper())
+    if not match: return
+    letters=match.group(1)
+    # Only conventional compact codes; ambiguous letters are left intact, not expanded.
+    if len(set(letters))!=3 or not set(letters)<=set('ABCD EFGHILMNP TU'.replace(' ','')): return
+    science=row['stream']=='Sciences'
+    items=[{'id':i,'name':ch,'letter':ch,'order_role':ch if ch in ('PCMBG' if science else 'HG') or ch in 'ET' else ''} for i,ch in enumerate(letters)]
+    ordered=''.join(x['letter'] for x in a_order_principals(items,science))
+    if ordered!=letters:
+        c.execute('UPDATE learners SET combination=? WHERE id=?',(ordered+raw[3:],lid))
+
+def backfill_a_subsidiaries():
+    with db() as c:
+        c.execute('BEGIN IMMEDIATE')
+        for row in c.execute("SELECT id FROM learners WHERE level='A-Level'").fetchall():
+            if refresh_registered_a_subjects(c,row['id']) is None:
+                reorder_legacy_a_combination(c,row['id'])
+
+A_AUTO_SUB_FIELDS = """<h4>Subsidiary subject (automatic)</h4><input name="subsidiary" type="hidden"><input data-auto-subsidiary readonly value="Select three principal subjects"><small>Principal Mathematics or Economics → Sub Mathematics; all other combinations → Sub ICT.</small><script type="application/json" data-subsidiary-catalog>{{ subsidiary|tojson }}</script>"""
+A_AUTO_SUB_SCRIPT = """<script>(function(){const panel=document.getElementById('a-register-subjects'),f=panel.closest('form'),boxes=[...panel.querySelectorAll('[name=principal]')],sub=f.elements.subsidiary,combo=f.elements.combination,stream=f.querySelector('[data-derived-stream]'),out=panel.querySelector('[data-auto-subsidiary]'),catalog=JSON.parse(panel.querySelector('[data-subsidiary-catalog]').textContent);
+function orderCombination(checked){
+const science=checked.some(b=>b.dataset.science==='1'), roles=checked.map(b=>b.dataset.orderRole);
+const mathGeo=roles.includes('M')&&roles.includes('G'), physicsBio=roles.includes('P')&&roles.includes('B');
+const prefs=science?[['P',0],...(mathGeo?[['G',2],['M',0]]:[]),...(physicsBio?[['B',2]]:[]),['C',1],...(!mathGeo?[['M',2]]:[]),...(!physicsBio?[['B',0]]:[])]:[['H',0],...(!roles.includes('H')?[['G',0]]:[])];
+prefs.push(['E',1],['T',1]);
+const orders=[];for(let i=0;i<3;i++)for(let j=0;j<3;j++)if(i!==j)orders.push([checked[i],checked[j],checked[3-i-j]]);
+function score(order){return prefs.map(([r,slot])=>{const i=order.findIndex(b=>b.dataset.orderRole===r);return i<0?0:Math.abs(i-slot);});}
+orders.sort((a,b)=>{const x=score(a),y=score(b);for(let i=0;i<x.length;i++)if(x[i]!==y[i])return x[i]-y[i];return 0;});
+return orders[0].map(b=>b.dataset.letter).join('');}
+function isScience(b){return b.dataset.science==='1';}
+function isCompatibleArt(b){return ['G','E','T'].includes(b.dataset.orderRole);}
+function isRestrictedArt(b){return !isScience(b)&&!isCompatibleArt(b);}
+function update(){const checked=boxes.filter(b=>b.checked),hasScience=checked.some(isScience),hasRestrictedArt=checked.some(isRestrictedArt),conflict=hasScience&&hasRestrictedArt;
+for(const b of boxes){const incompatible=(hasScience&&isRestrictedArt(b))||(hasRestrictedArt&&isScience(b));b.disabled=!b.checked&&(checked.length>=3||incompatible);const label=b.closest('label');if(label){label.style.opacity=b.disabled?'0.45':'';label.title=b.disabled&&incompatible?'Cannot be combined with the selected subjects':'';}}
+const count=document.getElementById('a-principal-count');count.textContent=checked.length+' / 3 principal subjects selected'+(conflict?' — incompatible existing selection. Uncheck a conflicting subject before saving.':'');count.style.color=conflict?'#b60000':'';
+const suffix=checked.some(b=>b.dataset.subMath==='1')?'SUB MATH':'SUB ICT';const match=catalog.find(x=>x.suffix===suffix);sub.value=!conflict&&checked.length===3&&match?String(match.id):'';out.value=conflict?'Resolve incompatible subjects':checked.length!==3?'Select three principal subjects':match?match.name:'Configure '+suffix+' in Subjects';if(combo)combo.value=!conflict&&checked.length===3&&match?orderCombination(checked)+'/'+suffix:'';if(stream)stream.value=conflict?'Resolve incompatible subjects':checked.length===3?(hasScience?'Sciences':'Arts'):'Select three principal subjects';}
+panel.addEventListener('change',update);update();})();</script>"""
+A_REGISTER_PANEL = """{% if level=='A-Level' %}<div id="a-register-subjects" style="margin-top:18px"><input type="hidden" name="a_registration_subjects" value="1"><h3>A-Level subject selection</h3><p class="muted">Choose exactly three principal subjects. General Paper and the subsidiary are assigned automatically. Science subjects can be combined only with other sciences, Geography, Economics or Entrepreneurship. Selecting History or any other incompatible Arts subject disables science subjects. Uncheck a subject to change your selection.</p><h4>Principal subjects</h4><div class="grid">{% for x in a_subjects.principal %}<label class="checkboxes"><input type="checkbox" name="principal" value="{{x.id}}" data-letter="{{x.letter}}" data-order-role="{{x.order_role}}" data-science="{{1 if x.science else 0}}" data-sub-math="{{1 if x.sub_math else 0}}"> {{x.name}}</label>{% endfor %}</div><p id="a-principal-count" class="muted" role="status"></p><h4>Compulsory subject</h4><label class="checkboxes"><input type="checkbox" checked disabled> General Paper</label>{% set subsidiary=a_subjects.subsidiary %}""" + A_AUTO_SUB_FIELDS + """{% if not a_subjects.gp or a_subjects.principal|length < 3 or not a_subjects.subsidiary %}<p class="muted">The active subject catalogue is incomplete. Configure the required subjects in <a href="{{url_for('subjects')}}">Subjects</a>.</p>{% endif %}</div>""" + A_AUTO_SUB_SCRIPT + """{% endif %}"""
+
 def learner_filter(values):
     level = values.get('level','')
     raw_year = str(values.get('year','')).strip()
@@ -869,13 +1031,16 @@ def learners():
             with db() as c:
                 try:
                     ids = o_choices(c, vals[1], f.getlist('o_elective')) if vals[0]=='O-Level' else None
+                    if vals[1] not in teacher_initials_classes(c,level,year): raise ValueError('Choose a class for the selected level.')
+                    a_selection=a_choices(c,f.getlist('principal'),f.get('subsidiary')) if level=='A-Level' else None
+                    if a_selection: vals[9]=a_selection[3]
                     identity = ple_identity(c,f.get('ple_year'),f.get('ple_index_no')) if vals[0]=='O-Level' else (None,None,None)
                     if vals[0]=='O-Level': vals[4]=identity[0]
                     cur = c.execute('INSERT INTO learners(level,class_name,stream,admission_no,index_no,first_name,last_name,gender,year,combination,guardian,phone,ple_index_no,ple_year,lin) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', (*vals,*identity))
                 except (ValueError,sqlite3.IntegrityError) as e:
                     flash(str(e)); return redirect(url_for('learners',year=year,level=level))
                 if ids is not None: o_save(c,cur.lastrowid,ids)
-                if level=='A-Level': g.autosave_stream=assign_a_stream(c,cur.lastrowid,previous='')
+                if a_selection: g.autosave_stream=a_save(c,cur.lastrowid,a_selection)
             g.autosave_edit_url = url_for('edit_learner',lid=cur.lastrowid)
             flash('Learner registered successfully.')
         return redirect(url_for('learners',year=year,level=level))
@@ -885,6 +1050,8 @@ def learners():
         return page('Learners',selector,year=year,level=level,years=years)
     with db() as c:
         o_subjects=o_catalog(c)
+        a_subjects=a_catalog(c)
+        register_classes=teacher_initials_classes(c,level,year)
         rows=c.execute('SELECT * FROM learners WHERE active=1 AND year=? AND level=? ORDER BY class_name,first_name,last_name',(year,level)).fetchall()
     q=request.args.get('q','').strip()
     cls=request.args.get('class','')
@@ -892,8 +1059,8 @@ def learners():
         rows=[r for r in rows if q.casefold() in ' '.join(str(r[k] or '') for k in ('first_name','last_name','admission_no','lin','ple_index_no','index_no')).casefold()]
     if cls:
         rows=[r for r in rows if r['class_name']==cls]
-    body=selector+'''<section class="panel"><h3>Register learner — {{level}} {{year}}</h3><form method="post" action="{{url_for('learners')}}"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="level" value="{{level}}"><div class="grid"><div><label>Learner's name *</label><input name="learner_name" required></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option>{{x}}</option>{% endfor %}</select></div><div><label>Stream</label>{% if level=='A-Level' %}<input data-derived-stream readonly value="Automatically assigned on saving"><small>Based on principal subjects.</small>{% else %}<select name="stream"><option value=""></option><option>Sciences</option><option>Arts</option></select>{% endif %}</div><div><label>Gender</label><select name="gender"><option></option><option>Male</option><option>Female</option></select></div><div><label>Admission number</label><input name="admission_no"></div>{% if level=='A-Level' %}<div><label>Index number</label><input name="index_no"></div><div><label>Combination</label><input name="combination"></div>{% endif %}<div><label>Guardian</label><input name="guardian"></div><div><label>Phone</label><input name="phone"></div></div>''' + PLE_PANEL + O_PANEL + '''<div class="actions"><span data-auto="create" data-learner-create="1"></span></div></form></section><section class="panel"><h3>Import learners (CSV / Excel)</h3><form method="post" action="{{url_for('import_learners')}}" enctype="multipart/form-data"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="level" value="{{level}}"><input type="file" name="file" accept=".csv,.xlsx,.xls" required><button>Import file</button></form><p class="muted small">Imports use the selected academic year and level. For new O-Level learners include PLE Index Number and PLE Year. LIN is generated automatically. Blank cells do not overwrite saved fields.</p></section><section class="panel"><h3>Learners ({{rows|length}}) — {{level}} {{year}}</h3><form method="get" class="grid"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="level" value="{{level}}"><div><label>Search LIN / PLE index / name / admission</label><input name="q" value="{{q}}"></div><div><label>Class</label><select name="class"><option value="">All</option>{% for x in academic_classes %}<option {{'selected' if x==cls else ''}}>{{x}}</option>{% endfor %}</select></div><div style="align-self:end"><span data-auto="load"></span></div></form><div class="tablewrap"><table><tr><th>Learner's name</th><th>Level</th><th>Class</th><th>Admission</th>{% if level=='O-Level' %}<th>PLE index</th><th>PLE year</th><th>LIN</th>{% else %}<th>Index number</th><th>Combination</th><th>Stream</th>{% endif %}<th></th></tr>{% for l in rows %}<tr><td>{{l.first_name}} {{l.last_name or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td>{{l.admission_no or ''}}</td>{% if level=='O-Level' %}<td>{{l.ple_index_no or ''}}</td><td>{{l.ple_year or ''}}</td><td>{{l.lin or 'Not assigned'}}</td>{% else %}<td>{{l.index_no or ''}}</td><td>{{l.combination or ''}}</td><td>{{l.stream or 'Select principal subjects'}}</td>{% endif %}<td><a href="{{url_for('edit_learner',lid=l.id)}}">Edit</a> · {% if l.level=='A-Level' %}<a href="{{url_for('learner_subjects',lid=l.id)}}">Subjects</a> · {% endif %}<form class="inline" method="post" action="{{url_for('delete_learner',lid=l.id)}}" onsubmit="return confirm('Delete this learner?')"><button class="secondary">Delete</button></form></td></tr>{% else %}<tr><td colspan="{{8}}">No matching learners.</td></tr>{% endfor %}</table></div></section>'''
-    return page('Learners',body,o_subjects=o_subjects,o_saved=[],ple_max_year=date.today().year,rows=rows,q=q,cls=cls,level=level,year=year,years=years)
+    body=selector+'''<section class="panel"><h3>Register learner — {{level}} {{year}}</h3><form method="post" action="{{url_for('learners')}}"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="level" value="{{level}}"><div class="grid"><div><label>Learner's name *</label><input name="learner_name" required></div><div><label>Class</label><select name="class_name" required><option value="">Select class</option>{% for x in register_classes %}<option>{{x}}</option>{% endfor %}</select></div><div><label>Stream</label>{% if level=='A-Level' %}<input data-derived-stream readonly value="Automatically assigned on saving"><small>Based on principal subjects.</small>{% else %}<select name="stream"><option value=""></option><option>Sciences</option><option>Arts</option></select>{% endif %}</div><div><label>Gender</label><select name="gender"><option></option><option>Male</option><option>Female</option></select></div><div><label>Admission number</label><input name="admission_no"></div>{% if level=='A-Level' %}<div><label>Index number</label><input name="index_no"></div><div><label>Combination (automatic)</label><input name="combination" readonly placeholder="Select subjects below"></div>{% endif %}<div><label>Guardian</label><input name="guardian"></div><div><label>Phone</label><input name="phone"></div></div>''' + PLE_PANEL + O_PANEL + A_REGISTER_PANEL + '''<div class="actions"><span data-auto="create" data-learner-create="1"></span></div></form></section><section class="panel"><h3>Import learners (CSV / Excel)</h3><form method="post" action="{{url_for('import_learners')}}" enctype="multipart/form-data"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="level" value="{{level}}"><input type="file" name="file" accept=".csv,.xlsx,.xls" required><button>Import file</button></form><p class="muted small">Imports use the selected academic year and level. For new O-Level learners include PLE Index Number and PLE Year. LIN is generated automatically. Blank cells do not overwrite saved fields.</p></section><section class="panel"><h3>Learners ({{rows|length}}) — {{level}} {{year}}</h3><form method="get" class="grid"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="level" value="{{level}}"><div><label>Search LIN / PLE index / name / admission</label><input name="q" value="{{q}}"></div><div><label>Class</label><select name="class"><option value="">All</option>{% for x in register_classes %}<option {{'selected' if x==cls else ''}}>{{x}}</option>{% endfor %}</select></div><div style="align-self:end"><span data-auto="load"></span></div></form><div class="tablewrap"><table><tr><th>Learner's name</th><th>Level</th><th>Class</th><th>Admission</th>{% if level=='O-Level' %}<th>PLE index</th><th>PLE year</th><th>LIN</th>{% else %}<th>Index number</th><th>Combination</th><th>Stream</th>{% endif %}<th></th></tr>{% for l in rows %}<tr><td>{{l.first_name}} {{l.last_name or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td>{{l.admission_no or ''}}</td>{% if level=='O-Level' %}<td>{{l.ple_index_no or ''}}</td><td>{{l.ple_year or ''}}</td><td>{{l.lin or 'Not assigned'}}</td>{% else %}<td>{{l.index_no or ''}}</td><td>{{l.combination or ''}}</td><td>{{l.stream or 'Select principal subjects'}}</td>{% endif %}<td><a href="{{url_for('edit_learner',lid=l.id)}}">Edit</a> · {% if l.level=='A-Level' %}<a href="{{url_for('learner_subjects',lid=l.id)}}">Subjects</a> · {% endif %}<form class="inline" method="post" action="{{url_for('delete_learner',lid=l.id)}}" onsubmit="return confirm('Delete this learner?')"><button class="secondary">Delete</button></form></td></tr>{% else %}<tr><td colspan="{{8}}">No matching learners.</td></tr>{% endfor %}</table></div></section>'''
+    return page('Learners',body,a_subjects=a_subjects,register_classes=register_classes,o_subjects=o_subjects,o_saved=[],ple_max_year=date.today().year,rows=rows,q=q,cls=cls,level=level,year=year,years=years)
 
 @app.route('/learners/<int:lid>/edit', methods=['GET', 'POST'])
 @login_required
@@ -911,6 +1078,8 @@ def edit_learner(lid):
         with db() as c:
             try:
                 ids=o_choices(c,f['class_name'],f.getlist('o_elective')) if f['level']=='O-Level' else None
+                a_selection=a_choices(c,f.getlist('principal'),f.get('subsidiary')) if f['level']=='A-Level' and f.get('a_registration_subjects') else None
+                if a_selection and f['class_name'] not in teacher_initials_classes(c,f['level'],int(f['year'])): raise ValueError('Choose a class for the selected level.')
                 identity=ple_identity(c,f.get('ple_year'),f.get('ple_index_no'),lid) if f['level']=='O-Level' else (r['ple_index_no'],r['ple_year'],r['lin'])
                 index_no=identity[0] if f['level']=='O-Level' else f.get('index_no','')
                 c.execute('UPDATE learners SET level=?,class_name=?,stream=?,admission_no=?,index_no=?,first_name=?,last_name=?,gender=?,year=?,combination=?,guardian=?,phone=?,ple_index_no=?,ple_year=?,lin=? WHERE id=?', (f['level'], f['class_name'], f.get('stream', ''), f.get('admission_no', ''), index_no, first, last, f.get('gender', ''), int(f.get('year') or date.today().year), f.get('combination', '') if f['level']=='A-Level' else (r['combination'] if r['level']=='O-Level' else ''), f.get('guardian', ''), f.get('phone', ''), *identity, lid))
@@ -918,11 +1087,14 @@ def edit_learner(lid):
                 flash(str(e)); return redirect(url_for('edit_learner',lid=lid))
             if ids is not None: o_save(c,lid,ids)
             elif r['level'] != f['level']: c.execute('DELETE FROM learner_subjects WHERE learner_id=?',(lid,))
-            if f['level']=='A-Level':
-                g.autosave_stream=assign_a_stream(c,lid,previous=r['stream'] if r['level']=='A-Level' and r['combination']==f.get('combination','') else '')
+            if a_selection:
+                g.autosave_stream=a_save(c,lid,a_selection)
+            elif f['level']=='A-Level':
+                g.autosave_stream=refresh_registered_a_subjects(c,lid) or assign_a_stream(c,lid,previous=r['stream'] if r['level']=='A-Level' and r['combination']==f.get('combination','') else '')
+                reorder_legacy_a_combination(c,lid)
         flash('Learner updated.')
         return redirect(url_for('learners',year=f.get('year'),level=f['level']))
-    body = '''<h1>Edit learner</h1><section class="panel"><form method="post"><div class="grid">{% for key,label in fields %}<div{% if key=='combination' %} id="combination-field"{% endif %}><label>{{label}}</label>{% if key=='learner_name' %}<input name="learner_name" value="{{r.first_name}}{% if r.last_name %} {{r.last_name}}{% endif %}" required>{% elif key=='level' %}<select name="level"><option {{'selected' if r.level=='O-Level'}}>O-Level</option><option {{'selected' if r.level=='A-Level'}}>A-Level</option></select>{% elif key=='class_name' %}<select name="class_name">{% for x in academic_classes %}<option {{'selected' if r.class_name==x}}>{{x}}</option>{% endfor %}</select>{% elif key=='stream' %}<input data-derived-stream readonly value="{{r.stream or 'Automatically assigned on saving'}}"><select name="stream"><option value=""></option>{% for x in stream_options %}<option {{'selected' if (r.stream or '').casefold()==x.casefold()}}>{{x}}</option>{% endfor %}</select>{% elif key=='year' %}<select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if r.year==y}}>{{y}}</option>{% endfor %}</select>{% else %}<input name="{{key}}" value="{{r[key] or ''}}">{% endif %}</div>{% endfor %}</div>''' + PLE_PANEL + O_PANEL + '''<script>(function(){const p=document.getElementById('combination-field'), l=p.closest('form').elements.level;function refresh(){p.hidden=l.value==='O-Level';p.style.display=p.hidden?'none':'';p.querySelector('input').disabled=p.hidden;const f=p.closest('form'),out=f.querySelector('[data-derived-stream]'),manual=f.elements.stream;out.hidden=p.hidden;out.style.display=p.hidden?'none':'';manual.hidden=!p.hidden;manual.style.display=p.hidden?'':'none';manual.disabled=!p.hidden;}l.addEventListener('change',refresh);refresh();})();</script>''' + '''<div class="actions"><span data-auto="edit"></span><a class="btn secondary" href="{{url_for('learners',year=r.year,level=r.level)}}">Back to learners</a></div></form></section>'''
+    body = '''<h1>Edit learner</h1><section class="panel"><form method="post"><div class="grid">{% for key,label in fields %}<div{% if key=='combination' %} id="combination-field"{% endif %}><label>{{label}}</label>{% if key=='learner_name' %}<input name="learner_name" value="{{r.first_name}}{% if r.last_name %} {{r.last_name}}{% endif %}" required>{% elif key=='level' %}<select name="level"><option {{'selected' if r.level=='O-Level'}}>O-Level</option><option {{'selected' if r.level=='A-Level'}}>A-Level</option></select>{% elif key=='class_name' %}<select name="class_name">{% for x in academic_classes %}<option {{'selected' if r.class_name==x}}>{{x}}</option>{% endfor %}</select>{% elif key=='stream' %}<input data-derived-stream readonly value="{{r.stream or 'Automatically assigned on saving'}}"><select name="stream"><option value=""></option>{% for x in stream_options %}<option {{'selected' if (r.stream or '').casefold()==x.casefold()}}>{{x}}</option>{% endfor %}</select>{% elif key=='combination' and r.level=='A-Level' %}<input name="combination" value="{{r.combination or ''}}" readonly><small><a href="{{url_for('learner_subjects',lid=r.id)}}">Change principal subjects</a></small>{% elif key=='year' %}<select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if r.year==y}}>{{y}}</option>{% endfor %}</select>{% else %}<input name="{{key}}" value="{{r[key] or ''}}">{% endif %}</div>{% endfor %}</div>''' + PLE_PANEL + O_PANEL + '''<script>(function(){const p=document.getElementById('combination-field'), l=p.closest('form').elements.level;function refresh(){p.hidden=l.value==='O-Level';p.style.display=p.hidden?'none':'';p.querySelector('input').disabled=p.hidden;const f=p.closest('form'),out=f.querySelector('[data-derived-stream]'),manual=f.elements.stream;out.hidden=p.hidden;out.style.display=p.hidden?'none':'';manual.hidden=!p.hidden;manual.style.display=p.hidden?'':'none';manual.disabled=!p.hidden;}l.addEventListener('change',refresh);refresh();})();</script>''' + '''<div class="actions"><span data-auto="edit"></span><a class="btn secondary" href="{{url_for('learners',year=r.year,level=r.level)}}">Back to learners</a></div></form></section>'''
     fields = [('learner_name', "Learner's name *"), ('level', 'Level'), ('class_name', 'Class'), ('stream', 'Stream'), ('admission_no', 'Admission number'), ('index_no', 'Index number'), ('gender', 'Gender'), ('year', 'Year'), ('combination', 'Combination'), ('guardian', 'Guardian'), ('phone', 'Phone')]
     stream_options = ['Sciences', 'Arts']
     if r['stream'] and r['stream'].casefold() not in {'sciences', 'science', 'arts'}:
@@ -1017,7 +1189,10 @@ def import_learners():
                 else:
                     cur=c.execute('INSERT INTO learners(' + ','.join(vals) + ') VALUES(' + ','.join('?' for _ in vals) + ')', tuple(vals.values())); ins += 1
                 if level=='A-Level':
-                    assign_a_stream(c,found['id'] if found else cur.lastrowid,previous=found['stream'] if found and vals.get('combination',found['combination'])==found['combination'] else '')
+                    lid=found['id'] if found else cur.lastrowid
+                    if refresh_registered_a_subjects(c,lid) is None:
+                        assign_a_stream(c,lid,previous=found['stream'] if found and vals.get('combination',found['combination'])==found['combination'] else '')
+                        reorder_legacy_a_combination(c,lid)
         flash(f'Import complete: {ins} new, {upd} updated, {skip} skipped.')
     except Exception as e:
         flash('Import failed: ' + str(e))
@@ -1033,26 +1208,19 @@ def learner_subjects(lid):
         subs = c.execute("SELECT * FROM subjects WHERE level='A-Level' AND active=1 ORDER BY name").fetchall()
         saved = {r['subject_id']: r['subject_type'] for r in c.execute('SELECT * FROM learner_subjects WHERE learner_id=?', (lid,)).fetchall()}
     if request.method == 'POST':
-        chosen = request.form.getlist('principal'); subsidiary = request.form.get('subsidiary', '')
-        if learner['level'] == 'A-Level' and (len(chosen) != 3 or len(set(chosen)) != 3 or not subsidiary):
-            flash('Choose three different principal subjects and one subsidiary subject. General Paper is added automatically.')
-        else:
+        try:
             with db() as c:
-                c.execute('DELETE FROM learner_subjects WHERE learner_id=?', (lid,))
-                for sid in chosen: c.execute("INSERT OR IGNORE INTO learner_subjects VALUES(?,?,'principal')", (lid, int(sid)))
-                gp = c.execute("SELECT id FROM subjects WHERE level='A-Level' AND (upper(name)='GP' OR upper(name) LIKE '%GENERAL PAPER%') ORDER BY id LIMIT 1").fetchone()
-                if gp: c.execute("INSERT OR IGNORE INTO learner_subjects VALUES(?,?,'subsidiary')", (lid, gp['id']))
-                if subsidiary: c.execute("INSERT OR IGNORE INTO learner_subjects VALUES(?,?,'subsidiary')", (lid, int(subsidiary)))
-                names = [c.execute('SELECT name FROM subjects WHERE id=?', (int(x),)).fetchone()['name'] for x in chosen]
-                subname = c.execute('SELECT name FROM subjects WHERE id=?', (int(subsidiary),)).fetchone()['name'] if subsidiary else ''
-                combination = ''.join(n[0].upper() for n in names) + ('/SUB MATH' if 'MATH' in subname.upper() else '/SUB ICT')
-                c.execute('UPDATE learners SET combination=? WHERE id=?', (combination, lid))
-                g.autosave_stream=assign_a_stream(c,lid,previous='')
+                selection=a_choices(c,request.form.getlist('principal'),request.form.get('subsidiary'))
+                g.autosave_stream=a_save(c,lid,selection)
+        except ValueError as e:
+            flash(str(e))
+        else:
             flash('Learner subject selections and combination saved.')
             return redirect(url_for('learners',year=learner['year'],level=learner['level']))
-    principal = [x for x in subs if not any(z in x['name'].upper() for z in ('SUB MATH', 'SUBSIDIARY MATHEMATICS', 'SUB ICT', 'SUBSIDIARY ICT', 'GENERAL PAPER')) and x['name'].upper() != 'GP']
-    subsidiary = [x for x in subs if any(z in x['name'].upper() for z in ('SUB MATH', 'SUBSIDIARY MATHEMATICS', 'SUB ICT', 'SUBSIDIARY ICT'))]
-    body = """<h1>Subject selection</h1><section class='panel'><h3>{{learner.first_name}} {{learner.last_name}} — {{learner.class_name}}</h3><p class='muted'>Choose three different principal subjects and one subsidiary. General Paper is compulsory and is added automatically when configured.</p><form method='post'><h4>Principal subjects</h4><div class='grid'>{% for s in principal %}<label class='checkboxes'><input type='checkbox' name='principal' value='{{s.id}}' {{'checked' if saved.get(s.id)=='principal'}}> {{s.name}}</label>{% endfor %}</div><h4>Subsidiary subject</h4><select name='subsidiary'><option value=''>Choose subsidiary</option>{% for s in subsidiary %}<option value='{{s.id}}' {{'selected' if saved.get(s.id)=='subsidiary'}}> {{s.name}}</option>{% endfor %}</select><div class='actions'><span data-auto="edit" data-principal="1"></span><a class='btn secondary' href='{{url_for("learners")}}'>Back to learners</a></div></form></section>"""
+    with db() as c:
+        catalog=a_catalog(c)
+    principal=catalog['principal']; subsidiary=catalog['subsidiary']
+    body = """<h1>Subject selection</h1><section class='panel'><h3>{{learner.first_name}} {{learner.last_name}} — {{learner.class_name}}</h3><p class='muted'>Choose three different principal subjects. General Paper and the subsidiary are assigned automatically. Science subjects can be combined only with other sciences, Geography, Economics or Entrepreneurship. Selecting History or any other incompatible Arts subject disables science subjects. Uncheck a subject to change your selection.</p><form method='post'><div id="a-register-subjects"><h4>Principal subjects</h4><div class='grid'>{% for s in principal %}<label class='checkboxes'><input type='checkbox' name='principal' value='{{s.id}}' data-letter='{{s.letter}}' data-order-role='{{s.order_role}}' data-science='{{1 if s.science else 0}}' data-sub-math='{{1 if s.sub_math else 0}}' {{'checked' if saved.get(s.id)=='principal'}}> {{s.name}}</label>{% endfor %}</div><p id="a-principal-count" class="muted" role="status"></p><label class="checkboxes"><input type="checkbox" checked disabled> General Paper</label>""" + A_AUTO_SUB_FIELDS + """<div class="grid"><div><label>Combination (automatic)</label><input name="combination" readonly></div><div><label>Stream (automatic)</label><input data-derived-stream readonly></div></div></div>""" + A_AUTO_SUB_SCRIPT + """<div class='actions'><span data-auto="edit" data-principal="1"></span><a class='btn secondary' href='{{url_for("learners",year=learner.year,level=learner.level)}}'>Back to learners</a></div></form></section>"""
     return page('Subject selection', body, learner=learner, principal=principal, subsidiary=subsidiary, saved=saved)
 
 @app.route('/subjects', methods=['GET', 'POST'])
@@ -1462,6 +1630,8 @@ def _make_science_a_level_pdf(l, rows, comment, year, term):
         for i in range(len(details),n): details.append(('',None,None,None))
         details=[((code if n==1 else f'{code}/{i+1}') if i<n else d[0],*d[1:]) for i,d in enumerate(details)]
         groups.append((name,r,details))
+    printed={name.casefold() for name,_,_ in groups}
+    groups.extend((r['subject'],r,list(r['details'])) for r in rows if r['subject'].casefold() not in printed and r.get('details'))
     xs=[85,242,310,390,470,543,615,847,937]
     top=279; head=65; bottom=807
     c.setFillColorRGB(0,0,0); rect(xs[0],top,xs[-1]-xs[0],head,True)
@@ -1576,6 +1746,8 @@ def _make_arts_a_level_pdf(l, rows, comment, year, term):
         for i in range(len(details),n): details.append(('',None,None,None))
         details=[(d[0] or (code if n==1 else f'{code}/{i+1}'),*d[1:]) for i,d in enumerate(details)]
         groups.append((name,r,details))
+    printed={name.casefold() for name,_,_ in groups}
+    groups.extend((r['subject'],r,list(r['details'])) for r in rows if r['subject'].casefold() not in printed and r.get('details'))
     xs=[85,242,310,390,470,543,615,847,937]
     top=279; head=65; bottom=807
     c.setFillColorRGB(0,0,0); rect(xs[0],top,xs[-1]-xs[0],head,True)
@@ -2232,7 +2404,19 @@ with db() as c:
         if name not in groups:
             c.execute("INSERT OR IGNORE INTO subjects(level,name,paper_count) VALUES('O-Level',?,1)",(name,))
     ensure_o_elective_catalog(c)
+    existing={stream_subject_key(r[0]) for r in c.execute("SELECT name FROM subjects WHERE level='A-Level'")}
+    defaults=[('General Paper','S101',1,A_GP_KEYS),('Subsidiary ICT','S850',2,A_ICT_KEYS),('Sub Mathematics','S475',1,A_MATH_KEYS)]
+    standard_codes={'Mathematics':'P425','Physics':'P510','Chemistry':'P525','Biology':'P530','Geography':'P250','Fine Art':'P610','Entrepreneurship':'P230','Economics':'P220','Agriculture':'P515','History':'P210','Christian Religious Education':'P245','Islamic Religious Education':'P235','Luganda':'P360','Literature in English':'P310'}
+    for name,aliases in ARTS_REPORT_SUBJECTS+SCIENCE_REPORT_SUBJECTS:
+        if name in standard_codes:
+            defaults.append((name,standard_codes[name],2,{stream_subject_key(a) for a in aliases}))
+    defaults.append(('Food and Nutrition','',1,{'foodandnutrition','foodnutrition','foodsandnutrition','foodsnutrition'}))
+    for name,code,papers,aliases in defaults:
+        if not existing & aliases:
+            c.execute("INSERT OR IGNORE INTO subjects(level,name,code,paper_count) VALUES('A-Level',?,?,?)",(name,code,papers))
+            existing.add(stream_subject_key(name))
 backfill_a_streams()
+backfill_a_subsidiaries()
 _ensure_badge_file()
 
 if __name__ == '__main__':
