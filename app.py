@@ -1485,6 +1485,34 @@ def toggle_subject(sid):
     flash('Subject status changed.')
     return redirect(url_for('subjects'))
 
+def marks_import_subject(raw, subjects, level):
+    label = str(raw or '').strip()
+    exact = [r for r in subjects if r['name'].strip().casefold() == label.casefold()]
+    if len(exact) == 1: return exact[0]
+    key = o_key(label)
+    if not key: raise ValueError('Subject is blank.')
+    keys = {key}
+    if level == 'O-Level':
+        for code, name, aliases in O_REPORT_SUBJECTS:
+            group = set(aliases) | {o_key(name), code}
+            if key in group: keys.update(group)
+        for aliases in O_CORE.values():
+            if key in aliases: keys.update(aliases)
+    matches = [r for r in subjects if o_key(r['name']) in keys]
+    if len(matches) == 1: return matches[0]
+    if len(matches) > 1: raise ValueError('Ambiguous subject: ' + label + '. Use the exact registered name.')
+    raise ValueError('Subject not found for selected level: ' + label)
+
+
+def marks_import_file_scope(filename):
+    # Converted files use S1_Term1_MID_TERM_Compulsory.xlsx, etc.
+    # Unlabelled legacy templates remain supported.
+    m = re.match(r'^S[. _-]*([1-6])[ _-]+TERM[ _-]*([1-3])[ _-]+(MID[ _-]+TERM|END[ _-]+OF[ _-]+TERM)(?:[ _.-]|$)', str(filename or ''), re.I)
+    if not m: return None
+    cls, term, exam = m.groups()
+    return 'S.'+cls, 'TERM '+term, re.sub(r'[ _-]+',' ',exam).upper()
+
+
 @app.route('/marks/import', methods=['GET', 'POST'])
 @login_required
 def import_marks_excel():
@@ -1499,17 +1527,26 @@ def import_marks_excel():
     term = request.values.get('term', 'TERM 1')
     assess = request.values.get('assessment', 'END OF TERM')
     errors = []
+    imported_count = 0
+    import_mode = request.form.get('import_mode', 'valid') if request.method == 'POST' else 'valid'
     if request.method == 'POST':
         try:
+            if import_mode not in ('valid', 'strict'): raise ValueError('Choose a valid import mode.')
             if level not in ('O-Level', 'A-Level') or cls not in classes or int(year) not in years or term not in terms or assess not in assessments:
                 raise ValueError('Choose valid examination details.')
             uploaded = request.files.get('file')
             if not uploaded or not uploaded.filename.lower().endswith('.xlsx'):
                 raise ValueError('Choose an Excel .xlsx file.')
+            scope = marks_import_file_scope(uploaded.filename)
+            if scope and scope != (cls, term, assess):
+                raise ValueError('This file is for %s, %s, %s. Select those examination details before importing.' % scope)
             import openpyxl
             book = openpyxl.load_workbook(uploaded, read_only=True, data_only=False)
             try:
                 ws = book['Marks'] if 'Marks' in book.sheetnames else book.active
+                processing_step(2, 'Reading Excel worksheet')
+                if ws.max_row is None:
+                    ws.calculate_dimension(force=True)
                 rows = ws.iter_rows(values_only=True)
                 headers = [str(v or '').strip().upper() for v in next(rows, ())]
                 required = ['SUBJECT', 'PAPER 1', 'PAPER 2', 'PAPER 3']
@@ -1534,12 +1571,14 @@ def import_marks_excel():
                     for r in learner_rows:
                         for key in {name_key((r['first_name'] or '')+' '+(r['last_name'] or '')), name_key((r['last_name'] or '')+' '+(r['first_name'] or ''))}:
                             if key: by_name.setdefault(key, set()).add(r['id'])
-                    subjects = {r['name'].strip().casefold(): r for r in c.execute('SELECT id,name,paper_count FROM subjects WHERE active=1 AND level=?', (level,))}
-                    eligible_by_subject = {s['id']:{l['id'] for l in marks_entry_learners(c,level,cls,int(year),s)} for s in subjects.values()}
+                    subjects = list(c.execute('SELECT id,name,paper_count FROM subjects WHERE active=1 AND level=?', (level,)))
+                    eligible_by_subject = {s['id']:{l['id'] for l in marks_entry_learners(c,level,cls,int(year),s)} for s in subjects}
                     pending = {}
+                    pending_rows = {}
+                    duplicate_keys = set()
                     for n, row in enumerate(rows, 2):
                         if ws.max_row: processing_step(5+int(45*min(n,ws.max_row)/max(1,ws.max_row)),"Validating Excel marks")
-                        if not any(v is not None and str(v).strip() for v in row): continue
+                        if not any(value(row, 'PAPER '+str(i)) is not None and str(value(row, 'PAPER '+str(i))).strip() for i in range(1,4)): continue
                         try:
                             raw = value(row, 'LEARNER ID')
                             name = name_key(value(row, 'LEARNER NAME'))
@@ -1558,8 +1597,7 @@ def import_marks_excel():
                                 lid = int(str(raw).strip()) if not isinstance(raw, float) else int(raw) if raw.is_integer() else -1
                                 if lid not in learners: raise ValueError('Learner ID is not registered in the selected class, level and year.')
                                 if name and lid not in by_name.get(name, set()): raise ValueError('Learner ID and name do not match.')
-                            s = subjects.get(str(value(row, 'SUBJECT') or '').strip().casefold())
-                            if not s: raise ValueError('Subject not found for selected level.')
+                            s = marks_import_subject(value(row, 'SUBJECT'), subjects, level)
                             vals = []
                             for i in range(1, 4):
                                 v = value(row, 'PAPER ' + str(i))
@@ -1574,13 +1612,18 @@ def import_marks_excel():
                             if all(v is None for v in vals): continue
                             if lid not in eligible_by_subject[s['id']]: raise ValueError('Learner does not offer this subject.')
                             key = (lid, s['id'])
-                            if key in pending: raise ValueError('Duplicate learner and subject row.')
+                            if key in duplicate_keys: raise ValueError('Duplicate learner and subject row; all duplicate rows are skipped.')
+                            if key in pending:
+                                duplicate_keys.add(key)
+                                del pending[key]
+                                errors.append(f'Row {pending_rows.pop(key)}: Duplicate learner and subject row; all duplicate rows are skipped.')
+                                raise ValueError('Duplicate learner and subject row; all duplicate rows are skipped.')
                             pending[key] = vals
+                            pending_rows[key] = n
                         except (ValueError, TypeError, OverflowError) as e:
-                            errors.append(f'Row {n}: {e}')
-                            if len(errors) >= 50: break
-                    if errors: raise ValueError('Import cancelled. Correct the errors below; no marks were changed.')
-                    if not pending: raise ValueError('No marks were supplied.')
+                            errors.append(f'Row {n} — {value(row, "LEARNER NAME") or value(row, "LIN") or value(row, "LEARNER ID") or "Unknown learner"} — {value(row, "SUBJECT") or "Unknown subject"}: {e}')
+                    if errors and import_mode == 'strict': raise ValueError('Import cancelled in strict mode. No marks were changed.')
+                    if not pending: raise ValueError('No valid marks were found. No marks were changed.')
                     c.execute('INSERT OR IGNORE INTO assessments(level,class_name,year,term,assessment) VALUES(?,?,?,?,?)', (level,cls,int(year),term,assess))
                     aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?',(level,cls,int(year),term,assess)).fetchone()[0]
                     for i,((lid,sid),vals) in enumerate(pending.items(),1):
@@ -1593,18 +1636,24 @@ def import_marks_excel():
                                 key=(lid,sid,aid,paper)
                                 if value=='ABS': c.execute('INSERT OR IGNORE INTO o_exam_absences VALUES(?,?,?,?)',key)
                                 else: c.execute('DELETE FROM o_exam_absences WHERE learner_id=? AND subject_id=? AND assessment_id=? AND paper=?',key)
+                imported_count = len(pending)
                 if level=='O-Level':
-                    for notice in sync_annual_promotions(cls,int(year),term,'END OF TERM'): flash(notice)
-                flash(f'Import successful: {len(pending)} learner-subject records saved.')
-                return redirect(url_for('import_marks_excel', level=level,class_name=cls,year=year,term=term,assessment=assess))
+                    try:
+                        for notice in sync_annual_promotions(cls,int(year),term,'END OF TERM'): flash(notice)
+                    except Exception:
+                        app.logger.exception('Promotion check failed after marks import')
+                        flash('Marks were saved, but the annual promotion check failed. Review promotions separately.')
+                if not errors:
+                    flash(f'Import successful: {imported_count} learner-subject records saved.')
+                    return redirect(url_for('import_marks_excel', level=level,class_name=cls,year=year,term=term,assessment=assess))
             finally:
                 book.close()
         except Exception as e:
             flash('Import failed: ' + str(e))
-    body = '''<h1>Import marks</h1><section class="panel"><p>Select the examination details, download the class template, enter raw marks out of 100 and upload it. LIN is preferred. Older templates may use learner IDs or a uniquely matching registered name. Blank marks do not overwrite saved marks. Existing nonblank marks will be updated. For O-Level, blank stored marks count as absence; use ABS to clear an existing mark and record absence through an import.</p><form method="post" enctype="multipart/form-data"><div class="grid">
+    body = '''<h1>Import marks</h1>{% if imported_count %}<section class="panel" role="status"><h3>{{imported_count}} learner-subject records saved; {{errors|length}} rows skipped.</h3><p>Skipped rows did not change any existing marks. Correct them and import again.</p></section>{% endif %}{% if errors %}<section class="panel"><h3>Import issues ({{errors|length}})</h3><div style="max-height:360px;overflow:auto">{% for e in errors %}<p>{{e}}</p>{% endfor %}</div></section>{% endif %}<section class="panel"><p>Select the examination details, download the class template, enter raw marks out of 100 and upload it. LIN is preferred. Older templates may use learner IDs or a uniquely matching registered name. Blank marks do not overwrite saved marks. Existing nonblank marks will be updated. For O-Level, blank stored marks count as absence; use ABS to clear an existing mark and record absence through an import.</p><form method="post" enctype="multipart/form-data"><div class="grid">
     {% for key,label,options,current in fields %}<div><label>{{label}}</label><select name="{{key}}">{% for x in options %}<option {{'selected' if x|string==current|string}}>{{x}}</option>{% endfor %}</select></div>{% endfor %}</div>
-    <div class="actions"><button type="submit" formaction="{{url_for('marks_import_template')}}" formmethod="get" formnovalidate>Download Excel template</button></div><label>Excel marks file (.xlsx)</label><input type="file" name="file" accept=".xlsx" required><button onclick="return confirm('Import marks and update existing nonblank scores?')">Import marks</button></form>{% if errors %}<h3>Import errors</h3>{% for e in errors %}<p>{{e}}</p>{% endfor %}{% endif %}</section>'''
-    return page('Import marks', body, errors=errors, fields=[('level','Level',['O-Level','A-Level'],level),('class_name','Class',classes,cls),('year','Year',[selected_academic_year()],year),('term','Term',terms,term),('assessment','Exam set',assessments,assess)])
+    <div class="actions"><button type="submit" formaction="{{url_for('marks_import_template')}}" formmethod="get" formnovalidate>Download Excel template</button></div><label>Excel marks file (.xlsx)</label><input type="file" name="file" accept=".xlsx" required><label>Import mode</label><select name="import_mode"><option value="valid" {{'selected' if import_mode=='valid'}}>Import valid rows only; list rejected rows</option><option value="strict" {{'selected' if import_mode=='strict'}}>Strict: cancel if any row is invalid</option></select><p class="muted">Only registered learners and offered subjects are accepted. No learner or subject registration is changed. Check class, year, term and exam set before uploading.</p><button onclick="return confirm('Import marks and update existing nonblank scores?')">Import marks</button></form></section>'''
+    return page('Import marks', body, errors=errors, imported_count=imported_count, import_mode=import_mode, fields=[('level','Level',['O-Level','A-Level'],level),('class_name','Class',classes,cls),('year','Year',[selected_academic_year()],year),('term','Term',terms,term),('assessment','Exam set',assessments,assess)])
 
 @app.route('/marks/import/template')
 @login_required
