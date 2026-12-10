@@ -577,6 +577,29 @@ LAYOUT = '''<!doctype html>
 ('settings','Settings / Import','M12 2v3 M12 19v3 M2 12h3 M19 12h3 M5 5l2 2 M17 17l2 2 M5 19l2-2 M17 7l2-2 M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0z','settings update_credentials import_grades') ] %}
 <a class="{{'active' if request.endpoint in related.split() else ''}}" {% if request.endpoint in related.split() %}aria-current="page"{% endif %} href="{{url_for(endpoint)}}"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="{{icon}}"/></svg><span>{{label}}</span></a>{% endfor %}
 <div class="nav-divider"></div><a href="{{url_for('logout')}}"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M10 4H4v16h6 M10 12h11 M17 8l4 4-4 4"/></svg><span>Log out</span></a></nav>
+<style>#seesa-progress{position:fixed;z-index:1000;right:14px;bottom:16px;width:min(350px,calc(100vw - 28px));background:#fff;color:#243b4b;border:1px solid #b9ccdf;border-radius:9px;padding:13px;box-shadow:0 4px 24px #112e5033;font:14px Arial,sans-serif}#seesa-progress[hidden]{display:none}#seesa-progress progress{width:100%;height:14px;accent-color:#246598}#seesa-progress .progress-head{display:flex;justify-content:space-between;gap:8px;font-weight:bold;margin-bottom:6px}@media print{#seesa-progress{display:none!important}}</style>
+<div id="seesa-progress" hidden role="status" aria-live="polite"><div class="progress-head"><span id="seesa-progress-label">Processing</span><span id="seesa-progress-number">0%</span></div><progress id="seesa-progress-bar" max="100" value="0"></progress><small id="seesa-progress-note">Waiting for server</small></div>
+<script>(function(){
+'use strict';const box=document.getElementById('seesa-progress'),bar=document.getElementById('seesa-progress-bar'),num=document.getElementById('seesa-progress-number'),label=document.getElementById('seesa-progress-label'),note=document.getElementById('seesa-progress-note');
+const originalFetch=window.fetch.bind(window), tasks=new Map();let hideTimer;
+function id(){const a=new Uint8Array(16);crypto.getRandomValues(a);return Array.from(a,x=>x.toString(16).padStart(2,'0')).join('');}
+function render(){clearTimeout(hideTimer);const t=Array.from(tasks.values()).at(-1);if(!t){hideTimer=setTimeout(()=>{if(!tasks.size)box.hidden=true;},1200);return;}box.hidden=false;label.textContent=t.label;bar.value=t.percent;num.textContent=t.percent+'%';note.textContent=t.message;}
+function start(text){const token=id(),t={label:text,percent:0,message:'Waiting for server',started:Date.now(),timer:null};tasks.set(token,t);render();
+ async function poll(){if(!tasks.has(token))return;try{const r=await originalFetch('/processing/'+token,{credentials:'same-origin',cache:'no-store'});if(r.ok){const j=await r.json();if(!tasks.has(token))return;t.percent=j.percent;t.message=j.message;render();if(j.state==='done'||j.state==='error'){finish(token,j.state==='done',j.message);return;}}}catch(e){}if(Date.now()-t.started>180000){finish(token,false,'Still waiting for the server. Check the page before retrying.');return;}if(tasks.has(token))t.timer=setTimeout(poll,700);}
+ t.timer=setTimeout(poll,350);return token;}
+function finish(token,ok,msg){const t=tasks.get(token);if(!t)return;clearTimeout(t.timer);if(ok)t.percent=100;t.message=msg||(ok?'Request completed':'Request failed');render();setTimeout(()=>{tasks.delete(token);render();},ok?650:4000);}
+function internal(url){return url.origin===location.origin&&!url.pathname.startsWith('/processing/')&&!url.pathname.startsWith('/reports/download/')&&!url.pathname.endsWith('/badge.png');}
+window.fetch=function(input,init){let u;try{u=new URL(input instanceof Request?input.url:input,location.href);}catch(e){return originalFetch(input,init);}if(!internal(u))return originalFetch(input,init);const token=start(u.pathname.endsWith('/preview-data')?'Preparing report preview':(init&&init.method==='POST'?'Saving changes':'Loading data'));const h=new Headers(init&&init.headers||(input instanceof Request?input.headers:undefined));h.set('X-SEESA-Progress',token);return originalFetch(input,Object.assign({},init,{headers:h})).then(r=>{finish(token,r.ok,r.ok?'Response received':'Request failed');return r;},e=>{if(e.name==='AbortError'){const t=tasks.get(token);if(t)clearTimeout(t.timer);tasks.delete(token);render();}else finish(token,false,'Connection interrupted');throw e;});};
+function trackedUrl(url,text){const token=start(text);url.searchParams.set('_seesa_progress',token);return url;}
+function follow(a){const u=new URL(a.href,location.href);if(!internal(u)||a.hasAttribute('data-no-progress')||a.target&&a.target!=='_self'||(u.hash&&u.pathname===location.pathname&&u.search===location.search))return false;location.assign(trackedUrl(u,/\\.pdf$|\\.csv$|\\/backup$|\\/template$/.test(u.pathname)?'Preparing download':'Loading page').href);return true;}
+window.addEventListener('click',e=>{if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;const a=e.target.closest('a[href]');if(a&&follow(a))e.preventDefault();});
+// Also covers existing automatic-save navigation after unsaved edits are flushed.
+window.seesaFollow=function(href){const a=document.createElement('a');a.href=href;if(!follow(a))location.assign(href);};
+function trackForm(f,submitter){const u=new URL(submitter&&submitter.hasAttribute('formaction')?submitter.formAction:f.action||location.href,location.href);if(!internal(u))return;const method=(submitter&&submitter.hasAttribute('formmethod')?submitter.formMethod:f.method||'get').toLowerCase();const token=start(method==='post'?'Processing submitted data':'Loading data');if(method==='get'){let h=f.querySelector('input[data-progress-token]');if(!h){h=document.createElement('input');h.type='hidden';h.name='_seesa_progress';h.dataset.progressToken='1';f.append(h);}h.value=token;}else{u.searchParams.set('_seesa_progress',token);if(submitter&&submitter.hasAttribute('formaction'))submitter.formAction=u.href;else f.action=u.href;}}
+window.addEventListener('submit',e=>{if(!e.defaultPrevented)trackForm(e.target,e.submitter);});
+const nativeSubmit=HTMLFormElement.prototype.submit;HTMLFormElement.prototype.submit=function(){trackForm(this,null);return nativeSubmit.call(this);};
+window.addEventListener('pageshow',()=>{const u=new URL(location.href);if(u.searchParams.has('_seesa_progress')){u.searchParams.delete('_seesa_progress');history.replaceState(history.state,'',u.href);} });
+})();</script>
 <main class="main" id="main-content">{% with messages=get_flashed_messages() %}{% for m in messages %}<div class="flash" role="status">{{m}}</div>{% endfor %}{% endwith %}{{content|safe}}</main></div>
 <script>document.addEventListener('click',function(e){var m=document.querySelector('.account-menu');if(m&&m.open&&!m.contains(e.target))m.open=false});document.addEventListener('keydown',function(e){if(e.key==='Escape'){var m=document.querySelector('.account-menu');if(m)m.open=false}});</script>
 <script>
@@ -652,7 +675,7 @@ function setup(marker){const f=marker.closest('form');if(!f)return;const mode=ma
 for(const marker of document.querySelectorAll('[data-auto]'))setup(marker);
 // Preserve explicit actions (deletion, import, credentials and downloads), but finish edits before navigating.
 document.addEventListener('click',e=>{const a=e.target.closest('a[href]');if(!a||e.defaultPrevented||e.ctrlKey||e.metaKey||e.shiftKey||a.target==='_blank'||a.origin!==location.origin||a.hash&&a.pathname===location.pathname)return;
- if(!states.some(s=>s.pending||changed(s)))return;e.preventDefault();go(()=>location.assign(a.href));});
+ if(!states.some(s=>s.pending||changed(s)))return;e.preventDefault();go(()=>window.seesaFollow?window.seesaFollow(a.href):location.assign(a.href));});
 document.addEventListener('submit',e=>{const f=e.target;if(e.defaultPrevented||loads.includes(f)||states.some(s=>s.f===f)||!states.some(s=>s.pending||changed(s)))return;
  e.preventDefault();const submitter=e.submitter;go(()=>{if(submitter&&submitter.hasAttribute('formaction')){f.action=submitter.formAction;f.method=submitter.formMethod||f.method;}HTMLFormElement.prototype.submit.call(f);});});
 window.addEventListener('beforeunload',e=>{if(states.some(s=>s.pending||changed(s))){e.preventDefault();e.returnValue='';}});
@@ -687,6 +710,26 @@ def selected_academic_year():
     if year not in ACADEMIC_YEARS:
         year = min(max(date.today().year, ACADEMIC_YEARS[0]), ACADEMIC_YEARS[-1])
     return year
+
+@app.before_request
+def start_processing_tracking():
+    if not session.get('logged_in') or request.endpoint in ('processing_status','bulk_report_file','report_badge','health'): return
+    token=request.headers.get('X-SEESA-Progress') or request.args.get('_seesa_progress')
+    if _valid_progress_id(token):
+        g.processing_token=token; g.processing_owner=str(session.get('username','admin')); g.processing_percent=0
+        try:
+            _cleanup_progress()
+            _write_progress(token,g.processing_owner,0,'Processing request')
+        except OSError: app.logger.warning('Progress storage unavailable',exc_info=True)
+
+@app.after_request
+def finish_processing_tracking(response):
+    token=getattr(g,'processing_token',None)
+    if token:
+        ok=response.status_code<400
+        try: _write_progress(token,g.processing_owner,100 if ok else getattr(g,'processing_percent',0),'Request completed' if ok else 'Request failed', 'done' if ok else 'error')
+        except OSError: app.logger.warning('Progress storage unavailable',exc_info=True)
+    return response
 
 @app.before_request
 def enforce_academic_year():
@@ -1320,7 +1363,8 @@ def import_learners():
         aliases = {'firstname': 'first_name', 'surname': 'last_name', 'lastname': 'last_name', 'classname': 'class_name', 'class': 'class_name', 'admission': 'admission_no', 'admissionno': 'admission_no', 'admissionnumber': 'admission_no', 'index': 'index_no', 'indexno': 'index_no', 'sex': 'gender', 'studentname': 'name', 'learnername': 'name', 'parent': 'guardian', 'pleindex':'ple_index_no','pleindexno':'ple_index_no','pleindexnumber':'ple_index_no','indexnumber':'index_no','pleyear':'ple_year','yearsatple':'ple_year','yearwhensatple':'ple_year','lin':'lin','linnumber':'lin'}
         ins = upd = skip = 0
         with db() as c:
-            for raw in data:
+            for i,raw in enumerate(data,1):
+                processing_step(10+int(85*i/max(1,len(data))),"Importing learner records")
                 row = {aliases.get(''.join(ch for ch in str(k).lower() if ch.isalnum()), ''.join(ch for ch in str(k).lower() if ch.isalnum())): str(v).strip() for k, v in raw.items() if k and v is not None}
                 if not row.get('first_name') and row.get('name'):
                     parts = row['name'].split(); row['first_name'] = parts[0]; row['last_name'] = ' '.join(parts[1:])
@@ -1494,6 +1538,7 @@ def import_marks_excel():
                     eligible_by_subject = {s['id']:{l['id'] for l in marks_entry_learners(c,level,cls,int(year),s)} for s in subjects.values()}
                     pending = {}
                     for n, row in enumerate(rows, 2):
+                        if ws.max_row: processing_step(5+int(45*min(n,ws.max_row)/max(1,ws.max_row)),"Validating Excel marks")
                         if not any(v is not None and str(v).strip() for v in row): continue
                         try:
                             raw = value(row, 'LEARNER ID')
@@ -1538,7 +1583,8 @@ def import_marks_excel():
                     if not pending: raise ValueError('No marks were supplied.')
                     c.execute('INSERT OR IGNORE INTO assessments(level,class_name,year,term,assessment) VALUES(?,?,?,?,?)', (level,cls,int(year),term,assess))
                     aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?',(level,cls,int(year),term,assess)).fetchone()[0]
-                    for (lid,sid),vals in pending.items():
+                    for i,((lid,sid),vals) in enumerate(pending.items(),1):
+                        processing_step(50+int(40*i/max(1,len(pending))),"Saving imported marks")
                         for paper,value in enumerate(vals,1):
                             if value is None: continue
                             col='paper'+str(paper)
@@ -1575,7 +1621,8 @@ def marks_import_template():
         learners = c.execute('SELECT id,first_name,last_name,lin FROM learners WHERE active=1 AND level=? AND class_name=? AND year=? ORDER BY first_name,last_name',(level,cls,year)).fetchall()
         subjects = c.execute('SELECT id,name FROM subjects WHERE active=1 AND level=? ORDER BY name',(level,)).fetchall()
         eligible = {s['id']:{l['id'] for l in marks_entry_learners(c,level,cls,year,s)} for s in subjects}
-        for l in learners:
+        for i,l in enumerate(learners,1):
+            processing_step(5+int(85*i/max(1,len(learners))),"Preparing Excel template")
             for s in subjects:
                 if l['id'] not in eligible[s['id']]: continue
                 ws.append([l['id'],(l['first_name']+' '+(l['last_name'] or '')).strip(),s['name'],None,None,None,l['lin'] or ''])
@@ -1658,7 +1705,8 @@ def marks():
                 if pending:
                     c.execute('INSERT OR IGNORE INTO assessments(level,class_name,year,term,assessment) VALUES(?,?,?,?,?)', (level,cls,year,term,assess))
                     aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?', (level,cls,year,term,assess)).fetchone()[0]
-                    for lid, papers in pending.items():
+                    for i,(lid,papers) in enumerate(pending.items(),1):
+                        processing_step(5+int(85*i/max(1,len(pending))),"Saving learner marks")
                         # Unsubmitted paper fields are never cleared; submitted blanks retain the existing clear-mark behaviour.
                         cols = ['paper'+str(i) for i in sorted(papers)]
                         vals = [None if papers[i] == 'ABS' else papers[i] for i in sorted(papers)]
@@ -2236,7 +2284,8 @@ def sync_annual_promotions(cls, year, term, assessment):
         roster=c.execute("SELECT * FROM learners WHERE year=? AND level='O-Level' AND class_name=? AND active=1 ORDER BY id",(year,cls)).fetchall()
         if not roster: return notices
         results=_o_report_data(roster[0]['id'],year,'TERM 3','END OF TERM',results_only=True) or {}
-        for l in roster:
+        for i,l in enumerate(roster,1):
+            promotion_processing_step(i,len(roster))
             lid=l['id']; result=str(results.get(lid,'')); name=(l['first_name']+' '+(l['last_name'] or '')).strip()
             prior=c.execute('SELECT * FROM annual_promotion_log WHERE source_id=? AND source_year=?',(lid,year)).fetchone()
             if prior:
@@ -2276,29 +2325,44 @@ def sync_annual_promotions(cls, year, term, assessment):
     return notices
 
 
-def _o_report_data(lid, year, term, assessment, results_only=False):
+def _o_report_data(lid, year, term, assessment, results_only=False, class_cache=None):
     with db() as c:
         l=c.execute("SELECT * FROM learners WHERE id=? AND level='O-Level' AND active=1 AND year=?",(lid,year)).fetchone()
         if not l: return None
         cls=l['class_name']
-        roster=c.execute("SELECT id FROM learners WHERE active=1 AND level='O-Level' AND class_name=? AND year=?",(cls,year)).fetchall()
-        subjects=c.execute("SELECT * FROM subjects WHERE level='O-Level' ORDER BY active DESC,id").fetchall()
-        chosen={r['id']:set() for r in roster}
-        for r in c.execute("SELECT ls.learner_id,ls.subject_id FROM learner_subjects ls JOIN learners l ON l.id=ls.learner_id JOIN subjects s ON s.id=ls.subject_id WHERE l.active=1 AND l.level='O-Level' AND l.class_name=? AND l.year=? AND s.level='O-Level'",(cls,year)): chosen[r['learner_id']].add(r['subject_id'])
-        sets=('MID TERM','END OF TERM') if assessment=='END OF TERM' else (assessment,)
-        scores={}
-        for r in c.execute("SELECT m.*,a.assessment FROM marks m JOIN assessments a ON a.id=m.assessment_id JOIN learners l ON l.id=m.learner_id WHERE a.level='O-Level' AND a.class_name=? AND a.year=? AND a.term=? AND l.active=1 AND l.level='O-Level' AND l.class_name=? AND l.year=?",(cls,year,term,cls,year)):
-            if r['assessment'] in sets: scores[r['learner_id'],r['subject_id'],r['assessment']]=r
-        absences={(r['learner_id'],r['subject_id'],r['assessment'],r['paper']) for r in c.execute("SELECT x.*,a.assessment FROM o_exam_absences x JOIN assessments a ON a.id=x.assessment_id WHERE a.level='O-Level' AND a.class_name=? AND a.year=? AND a.term=?",(cls,year,term)) if r['assessment'] in sets}
-        initials=teacher_initials_for(c,'O-Level',cls,year,term)
+        cache_key=(cls,year,term,assessment)
+        snapshot=class_cache.get(cache_key) if class_cache is not None else None
+        if snapshot is None:
+            roster=c.execute("SELECT id FROM learners WHERE active=1 AND level='O-Level' AND class_name=? AND year=?",(cls,year)).fetchall()
+            subjects=c.execute("SELECT * FROM subjects WHERE level='O-Level' ORDER BY active DESC,id").fetchall()
+            chosen={r['id']:set() for r in roster}
+            for r in c.execute("SELECT ls.learner_id,ls.subject_id FROM learner_subjects ls JOIN learners l ON l.id=ls.learner_id JOIN subjects s ON s.id=ls.subject_id WHERE l.active=1 AND l.level='O-Level' AND l.class_name=? AND l.year=? AND s.level='O-Level'",(cls,year)): chosen[r['learner_id']].add(r['subject_id'])
+            sets=('MID TERM','END OF TERM') if assessment=='END OF TERM' else (assessment,)
+            scores={}
+            for r in c.execute("SELECT m.*,a.assessment FROM marks m JOIN assessments a ON a.id=m.assessment_id JOIN learners l ON l.id=m.learner_id WHERE a.level='O-Level' AND a.class_name=? AND a.year=? AND a.term=? AND l.active=1 AND l.level='O-Level' AND l.class_name=? AND l.year=?",(cls,year,term,cls,year)):
+                if r['assessment'] in sets: scores[r['learner_id'],r['subject_id'],r['assessment']]=r
+            absences={(r['learner_id'],r['subject_id'],r['assessment'],r['paper']) for r in c.execute("SELECT x.*,a.assessment FROM o_exam_absences x JOIN assessments a ON a.id=x.assessment_id WHERE a.level='O-Level' AND a.class_name=? AND a.year=? AND a.term=?",(cls,year,term)) if r['assessment'] in sets}
+            initials=teacher_initials_for(c,'O-Level',cls,year,term)
+            snapshot=(roster,subjects,chosen,sets,scores,absences,initials)
+            if class_cache is not None: class_cache[cache_key]=snapshot
+        else:
+            roster,subjects,chosen,sets,scores,absences,initials=snapshot
         aid=c.execute("SELECT id FROM assessments WHERE level='O-Level' AND class_name=? AND year=? AND term=? AND assessment=?",(cls,year,term,assessment)).fetchone()
         comment=c.execute('SELECT * FROM comments WHERE learner_id=? AND assessment_id=?',(lid,aid[0])).fetchone() if aid else None
         meta=c.execute('SELECT * FROM o_report_details WHERE learner_id=? AND year=? AND term=? AND assessment=?',(lid,year,term,assessment)).fetchone()
     byid={s['id']:s for s in subjects}
     required=set(O_CORE if o_junior(cls) else list(O_CORE)[:7])
-    def offered(i):
-        # Preserve historical scores, including for unconfigured legacy learners.
-        return chosen[i] | {sid for sid,s in byid.items() if s['active'] and o_group(s['name']) in required} | {sid for (li,sid,a),v in scores.items() if li==i and any(v[f'paper{p}'] is not None for p in (1,2,3)) and not chosen[i]}
+    offered_key=('offered',cache_key)
+    offered_ids=class_cache.get(offered_key) if class_cache is not None else None
+    if offered_ids is None:
+        core_ids={sid for sid,sub in byid.items() if sub['active'] and o_group(sub['name']) in required}
+        historical={i:set() for i in chosen}
+        for (i,sid,period),v in scores.items():
+            if i in historical and any(v[f'paper{p}'] is not None for p in (1,2,3)):
+                historical[i].add(sid)
+        offered_ids={i:ids | core_ids | (historical[i] if not ids else set()) for i,ids in chosen.items()}
+        if class_cache is not None: class_cache[offered_key]=offered_ids
+    def offered(i): return offered_ids[i]
     def mark(i,sid,a):
         r=scores.get((i,sid,a)); s=byid.get(sid)
         if not r or not s: return None
@@ -2319,7 +2383,11 @@ def _o_report_data(lid, year, term, assessment, results_only=False):
         ids=offered(i)
         vals=[values(i,sid)[2] for sid in ids]
         return sum(v or 0 for v in vals)/len(ids) if ids and any(v is not None for v in vals) else None
-    averages={r['id']:average(r['id']) for r in roster}
+    averages_key=('averages',cache_key)
+    averages=class_cache.get(averages_key) if class_cache is not None else None
+    if averages is None:
+        averages={r['id']:average(r['id']) for r in roster}
+        if class_cache is not None: class_cache[averages_key]=averages
     avg=averages[lid]
     pos=1+sum(v is not None and v>avg+1e-8 for v in averages.values()) if avg is not None else None
     ids=offered(lid); rows=[]; used=set()
@@ -2783,10 +2851,14 @@ def report_preview_data(lid):
         l = c.execute('SELECT level FROM learners WHERE id=? AND year=? AND active=1',(lid,y)).fetchone()
     if not l: abort(404)
     if l['level']=='A-Level': a='END OF TERM'
+    processing_step(5,'Preparing learner report')
     out = make_pdf(lid, y, t, a)
     if out is None: abort(404)
+    processing_step(65,'Report generated')
     try:
-        images = _report_preview_images(out.getvalue())
+        with _PDFIUM_LOCK:
+            images = _report_preview_images(out.getvalue())
+        processing_step(95,'Report preview rendered')
     except Exception:
         app.logger.exception('Report preview rendering failed')
         return jsonify(ok=False, message='Report preview unavailable.'), 503
@@ -2805,8 +2877,10 @@ def learner_pdf(lid):
         l = c.execute('SELECT * FROM learners WHERE id=? AND year=? AND active=1',(lid,y)).fetchone()
     if not l: abort(404)
     if l['level']=='A-Level': a='END OF TERM'
+    processing_step(5,'Preparing learner report')
     out = make_pdf(lid, y, t, a)
     if out is None: abort(404)
+    processing_step(65,'Report generated')
     fn = report_file_title(l['class_name'],y,t,a,l['level'],l['stream'],learner=l)
     return send_file(out, as_attachment=request.args.get('inline') != '1', download_name=fn, mimetype='application/pdf')
 
@@ -2826,54 +2900,172 @@ def bulk_report_sort_key(data):
     return (not totals, points is None, -(points or 0), -average, *name)
 
 
-def prepare_bulk_reports(learners, level, year, term, assessment):
+def prepare_bulk_reports(learners, level, year, term, assessment, progress=None):
     loader = _o_report_data if level == 'O-Level' else report_data
     prepared = []
-    for learner in learners:
-        data = loader(learner['id'], year, term, assessment)
+    class_cache={}
+    for index, learner in enumerate(learners,1):
+        data = loader(learner['id'], year, term, assessment, class_cache=class_cache) if level=='O-Level' else loader(learner['id'], year, term, assessment)
+        if progress: progress(5+int(30*index/max(1,len(learners))),f'Preparing learner results ({index}/{len(learners)})')
         if data is None:
             abort(409, description='A learner report could not be generated. Please reload the class and try again.')
         prepared.append(data)
     return sorted(prepared, key=bulk_report_sort_key)
 
 
-@app.route('/reports/class.zip')  # Legacy bookmarks remain functional; output is now PDF.
+# Bulk jobs are performed outside the web request to avoid gateway timeouts.
+import threading, time, json, uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+_PROGRESS_DIR=Path(DATA_DIR)/'seesa_processing'
+_PROGRESS_DIR.mkdir(mode=0o700,parents=True,exist_ok=True)
+_BULK_POOL=ThreadPoolExecutor(max_workers=1,thread_name_prefix='seesa-reports')
+_PDFIUM_LOCK=threading.RLock()
+_JOB_TTL=24*3600
+_LAST_PROGRESS_CLEANUP=0.0
+_PROGRESS_CLEANUP_LOCK=threading.Lock()
+
+def _valid_progress_id(value):
+    return bool(re.fullmatch(r'[0-9a-f]{32}',str(value or '')))
+
+def _progress_path(token): return _PROGRESS_DIR/(token+'.json')
+
+def _read_progress(token):
+    if not _valid_progress_id(token): return None
+    try: return json.loads(_progress_path(token).read_text(encoding='utf-8'))
+    except (OSError,ValueError): return None
+
+def _write_progress(token, owner, percent, message, state='working', **extra):
+    if not _valid_progress_id(token): return
+    payload=dict(owner=owner,percent=max(0,min(100,int(percent))),message=message,state=state,updated=time.time(),**extra)
+    tmp=None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=_PROGRESS_DIR,delete=False) as f:
+            tmp=f.name; json.dump(payload,f)
+        os.replace(tmp,_progress_path(token))
+    finally:
+        if tmp and os.path.exists(tmp): os.unlink(tmp)
+
+def _cleanup_progress():
+    global _LAST_PROGRESS_CLEANUP
+    with _PROGRESS_CLEANUP_LOCK:
+        now=time.time()
+        if now-_LAST_PROGRESS_CLEANUP<300: return
+        _LAST_PROGRESS_CLEANUP=now
+    cutoff=now-_JOB_TTL
+    for path in _PROGRESS_DIR.glob('*.json'):
+        try:
+            if path.stat().st_mtime<cutoff:
+                path.unlink(missing_ok=True)
+                (_PROGRESS_DIR/(path.stem+'.pdf')).unlink(missing_ok=True)
+                (_PROGRESS_DIR/(path.stem+'.part')).unlink(missing_ok=True)
+        except OSError: pass
+
+def promotion_processing_step(index,total):
+    from flask import has_request_context
+    if not has_request_context(): return
+    if request.endpoint in ('marks','import_marks_excel'):
+        processing_step(90+int(9*index/max(1,total)),"Checking annual promotions")
+    else:
+        processing_step(5+int(20*index/max(1,total)),"Checking annual promotions")
+
+def processing_step(percent,message):
+    from flask import has_request_context
+    if not has_request_context(): return
+    token=getattr(g,'processing_token',None)
+    if not token: return
+    old=getattr(g,'processing_percent',0)
+    percent=max(old,min(99,int(percent)))
+    # Avoid thousands of filesystem writes for large imports.
+    if percent==old and getattr(g,'processing_message',None)==message: return
+    g.processing_percent=percent; g.processing_message=message
+    try: _write_progress(token,g.processing_owner,percent,message)
+    except OSError: app.logger.warning('Progress storage unavailable',exc_info=True)
+
+@app.route('/processing/<token>')
+@login_required
+def processing_status(token):
+    info=_read_progress(token)
+    if not info or info.get('owner')!=str(session.get('username','admin')): abort(404)
+    return jsonify({k:v for k,v in info.items() if k in ('percent','message','state','updated','filename')})
+
+
+def build_class_report_file(token,owner,learners,level,cls,year,term,assessment,stream):
+    path=_PROGRESS_DIR/(token+'.pdf'); part=_PROGRESS_DIR/(token+'.part')
+    def progress(pct,msg): _write_progress(token,owner,pct,msg)
+    try:
+        progress(1,'Checking class and promotional status')
+        if level=='O-Level': sync_annual_promotions(cls,year,term,assessment)
+        prepared=prepare_bulk_reports(learners,level,year,term,assessment,progress)
+        # PDFium is not thread-safe; only one PDFium operation at a time per process.
+        import pypdfium2 as pdfium
+        with _PDFIUM_LOCK:
+            combined=pdfium.PdfDocument.new()
+        try:
+            for i,data in enumerate(prepared,1):
+                report=make_pdf(data[0]['id'],year,term,assessment,prepared_data=data)
+                if report is None: raise ValueError('Unable to generate a learner report.')
+                try:
+                    with _PDFIUM_LOCK:
+                        source=pdfium.PdfDocument(report.getvalue())
+                        try: combined.import_pages(source)
+                        finally: source.close()
+                finally: report.close()
+                progress(35+int(60*i/len(prepared)),f'Generating report cards ({i}/{len(prepared)})')
+            progress(97,'Saving combined PDF')
+            with _PDFIUM_LOCK:
+                combined.save(str(part))
+        finally:
+            with _PDFIUM_LOCK: combined.close()
+        os.replace(part,path)
+        filename=report_file_title(cls,year,term,assessment,level,stream)
+        _write_progress(token,owner,100,'PDF ready for download','done',filename=filename)
+    except Exception:
+        app.logger.exception('Bulk report generation failed')
+        part.unlink(missing_ok=True); path.unlink(missing_ok=True)
+        previous=_read_progress(token) or {}
+        _write_progress(token,owner,previous.get('percent',0),'Could not generate the class PDF. Try again or check the server logs.','error')
+
+@app.route('/reports/class.zip')
 @app.route('/reports/class.pdf')
 @login_required
 def class_pdf():
-    import pypdfium2 as pdfium
-    level = request.args.get('level','O-Level'); cls = selected_class(level, request.args.get('class_name'), strict='class_name' in request.args)
-    y = selected_academic_year(); term = request.args.get('term','TERM 1'); ass = request.args.get('assessment','END OF TERM')
-    stream = report_stream(request.args.get('stream','')) if level=='A-Level' else ''
-    if level=='A-Level': ass='END OF TERM'
-    ls = report_roster(level, cls, y, stream)
-    if not ls: abort(404, description='No learners in the selected class and stream.')
-    # Name a homogeneous A-Level class by its stream even when All streams is selected.
+    level=request.args.get('level','O-Level'); cls=selected_class(level,request.args.get('class_name'),strict='class_name' in request.args)
+    year=selected_academic_year(); term=request.args.get('term','TERM 1'); assessment=request.args.get('assessment','END OF TERM')
+    stream=report_stream(request.args.get('stream','')) if level=='A-Level' else ''
+    if level=='A-Level': assessment='END OF TERM'
+    learners=report_roster(level,cls,year,stream)
+    if not learners: abort(404,description='No learners in the selected class and stream.')
     if level=='A-Level' and not stream:
-        streams = {report_stream(l['stream']) for l in ls}
+        streams={report_stream(l['stream']) for l in learners}
         if len(streams)==1: stream=next(iter(streams))
-    if level=='O-Level': sync_annual_promotions(cls,y,term,ass)
-    prepared = prepare_bulk_reports(ls, level, y, term, ass)
-    out = io.BytesIO()
-    combined = pdfium.PdfDocument.new()
-    try:
-        for data in prepared:
-            l = data[0]
-            report = make_pdf(l['id'], y, term, ass, prepared_data=data)
-            if report is None: abort(409, description='A learner report could not be generated. Please reload the class and try again.')
-            try:
-                source = pdfium.PdfDocument(report.getvalue())
-                try:
-                    combined.import_pages(source)
-                finally:
-                    source.close()
-            finally:
-                report.close()
-        combined.save(out)
-    finally:
-        combined.close()
-    out.seek(0)
-    return send_file(out, as_attachment=True, download_name=report_file_title(cls,y,term,ass,level,stream), mimetype='application/pdf')
+    _cleanup_progress()
+    token=uuid.uuid4().hex; owner=str(session.get('username','admin'))
+    _write_progress(token,owner,0,'Waiting to generate class reports')
+    _BULK_POOL.submit(build_class_report_file,token,owner,learners,level,cls,year,term,assessment,stream)
+    return redirect(url_for('bulk_report_job',token=token,level=level,class_name=cls,year=year,term=term,assessment=assessment,stream=stream,count=len(learners)))
+
+@app.route('/reports/job/<token>')
+@login_required
+def bulk_report_job(token):
+    info=_read_progress(token)
+    if not info or info.get('owner')!=str(session.get('username','admin')): abort(404)
+    level=request.args.get('level','O-Level'); cls=selected_class(level,request.args.get('class_name'))
+    year=request.args.get('year',type=int,default=selected_academic_year()); term=request.args.get('term','TERM 1'); assessment=request.args.get('assessment','END OF TERM'); stream=report_stream(request.args.get('stream',''))
+    count=request.args.get('count',type=int,default=0)
+    return page('Class PDF download', BULK_PROGRESS_BODY, token=token, count=count, filename=report_file_title(cls,year,term,assessment,level,stream),back=url_for('reports',level=level,class_name=cls,year=year,term=term,assessment=assessment,stream=stream),status_url=url_for('processing_status',token=token),file_url=url_for('bulk_report_file',token=token))
+
+@app.route('/reports/download/<token>')
+@login_required
+def bulk_report_file(token):
+    info=_read_progress(token)
+    if not info or info.get('owner')!=str(session.get('username','admin')): abort(404)
+    if info.get('state')!='done' or not info.get('filename'): abort(409,description='The PDF is not ready yet.')
+    path=_PROGRESS_DIR/(token+'.pdf')
+    if not path.is_file(): abort(404,description='The report file expired. Generate it again.')
+    return send_file(path,as_attachment=True,download_name=info['filename'],mimetype='application/pdf',conditional=True)
+
+BULK_PROGRESS_BODY=r'''<h1>Class report download</h1><section class="panel"><h3>{{filename}}</h3><p>{{count}} learner(s) — sorted by performance</p><div style="display:flex;align-items:center;gap:12px"><progress id="bulk-bar" max="100" value="0" style="width:100%;height:22px"></progress><strong id="bulk-percent">0%</strong></div><p id="bulk-message" role="status" aria-live="polite">Waiting to generate reports…</p><div class="actions"><a id="bulk-download" class="btn" style="display:none" href="{{file_url}}" hidden data-no-progress>Download PDF</a><a class="btn secondary" href="{{back}}">Back to reports</a></div><p class="muted" id="bulk-help">Keep this page open until the PDF is ready.</p></section><script>(function(){const status={{status_url|tojson}},link=document.getElementById('bulk-download'),bar=document.getElementById('bulk-bar'),pct=document.getElementById('bulk-percent'),msg=document.getElementById('bulk-message'),help=document.getElementById('bulk-help');let failures=0;async function poll(){try{const r=await fetch(status,{cache:'no-store',credentials:'same-origin'});if(!r.ok)throw Error('Status unavailable');const j=await r.json();failures=0;bar.value=j.percent;pct.textContent=j.percent+'%';msg.textContent=j.message;if(j.state==='done'){link.hidden=false;link.style.display='inline-block';help.textContent='PDF is ready. Tap Download PDF if the automatic download does not start.';try{if(!sessionStorage.getItem('seesa-downloaded-'+status)){sessionStorage.setItem('seesa-downloaded-'+status,'1');link.click();}}catch(e){link.click();}return;}if(j.state==='error'){help.textContent='Return to reports and try again.';return;}if(Date.now()/1000-j.updated>600){help.textContent='The server has not updated this job for 10 minutes. Return to reports and try again.';return;}}catch(e){if(++failures>=15){msg.textContent='Connection lost. Refresh this page or return to reports.';return;}msg.textContent='Reconnecting to server…';}setTimeout(poll,800);}poll();})();</script>'''
 
 @app.route('/reports/export.csv')
 @login_required
@@ -2887,7 +3079,8 @@ def export_marks():
         learners=c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND year=?',(level,cls,y)).fetchall()
         results=_o_report_data(learners[0]['id'],y,term,ass,results_only=True) if level=='O-Level' and learners else {}
         absences={(r['learner_id'],r['subject_id'],r['paper']) for r in c.execute('SELECT learner_id,subject_id,paper FROM o_exam_absences WHERE assessment_id=?',(aid,))} if level=='O-Level' else set()
-        for l in learners:
+        for i,l in enumerate(learners,1):
+            processing_step(5+int(90*i/max(1,len(learners))),"Exporting class marks")
             registered = {r[0] for r in c.execute('SELECT ls.subject_id FROM learner_subjects ls JOIN subjects s ON s.id=ls.subject_id WHERE ls.learner_id=? AND s.level=?',(l['id'],level))} if level=='O-Level' else set()
             required = set(O_CORE if o_junior(cls) else list(O_CORE)[:7])
             for s in c.execute('SELECT * FROM subjects WHERE level=? AND active=1', (level,)):
@@ -2980,7 +3173,7 @@ def backup():
     try:
         with db() as source:
             target = sqlite3.connect(path)
-            source.backup(target)
+            source.backup(target,progress=lambda status,remaining,total: processing_step(int(95*(total-remaining)/max(1,total)),"Backing up database"))
             target.close()
         response = send_file(path, as_attachment=True, download_name='seesa_reports_backup.db', mimetype='application/x-sqlite3')
         response.call_on_close(lambda: os.path.exists(path) and os.remove(path))
