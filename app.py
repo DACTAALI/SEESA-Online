@@ -452,12 +452,13 @@ def report_data(lid, year, term, assessment):
         total_points = get_total_points(*(r['grade'] for r in rows))
         pts_for_comment = [grade_point(r['grade']) for r in rows if r['grade'] and str(r['grade']).strip()]
         conduct = (comment['conduct'] or '') if comment else ''
-        teacher = (comment['teacher_comment'] or comment['conduct']) if comment else ''
+        teacher = (comment['teacher_comment'] or comment['class_teacher'] or '') if comment else ''
         head = comment['head_comment'] if comment else ''
         if l['level'] == 'A-Level':
             teacher = teacher or get_class_teacher_comment(total_points or 0, len(pts_for_comment))
             head = head or get_head_teacher_comment(total_points or 0, len(pts_for_comment))
-        return l, rows, {'teacher_comment': teacher, 'head_comment': head, 'conduct': conduct, 'total_points': total_points}
+        extra = c.execute('SELECT project_work, fees_balance FROM o_report_details WHERE learner_id=? AND year=? AND term=? AND assessment=?',(lid,year,term,assessment)).fetchone()
+        return l, rows, {'teacher_comment': teacher, 'head_comment': head, 'conduct': conduct_label(conduct), 'total_points': total_points, 'project_work': extra['project_work'] if extra else '', 'fees_balance': extra['fees_balance'] if extra else ''}
 
 LOGIN = '''<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>SEESA Login</title><style>*{box-sizing:border-box}body{margin:0;font-family:Arial;background:linear-gradient(135deg,#112e50,#246a9e);min-height:100vh;display:grid;place-items:center;color:#182b45}.panel{background:white;padding:38px;border-radius:16px;width:min(420px,92vw);box-shadow:0 20px 60px #001a3b55}.brand{font-size:28px;font-weight:800;color:#15385f}.muted{color:#64748b}label{display:block;margin:18px 0 6px}input{width:100%;padding:13px;border:1px solid #ccd6e2;border-radius:8px;font-size:16px}button,.btn{background:#1769aa;color:white;border:0;border-radius:8px;padding:12px 17px;cursor:pointer;text-decoration:none;display:inline-block}.full{width:100%;margin-top:22px}.msg{background:#fff0e8;padding:10px;border-radius:8px;margin:12px 0}.link{color:#1769aa;text-decoration:none;font-size:13px}</style></head><body><form class="panel" method="post"><div class="brand">SEESA</div><p class="muted">REPORT CARD MANAGER</p><h2>Sign in to your school</h2>{% with messages=get_flashed_messages() %}{% for m in messages %}<div class="msg">{{m}}</div>{% endfor %}{% endwith %}<label>Username</label><input name="username" required autofocus><label>Password</label><input type="password" name="password" required><button class="full">Sign in</button><p style="margin-top:14px"><a class="link" href="{{url_for('reset_credentials')}}">Forgot username or password?</a></p><p class="muted" style="font-size:12px">Secure school management portal</p></form></body></html>'''
 
@@ -482,6 +483,7 @@ LAYOUT = '''<!doctype html>
 ('subjects','Subjects','M4 3h16v18H4z M8 7h8 M8 11h8 M8 15h6','subjects'),
 ('import_marks_excel','Import Marks','M12 16V3 M7 8l5-5 5 5 M4 16v5h16v-5','import_marks_excel'),
 ('marks','Marks Entry','M4 17l-1 5 5-1 12-12-4-4z M14 7l4 4','marks'),
+('o_report_extras','Conduct / Fees / Project Work','M4 4h16v16H4z M8 9h8 M8 14h8','o_report_extras'),
 ('reports','Report Cards','M5 3h10l4 4v14H5z M15 3v5h4 M8 12h8 M8 16h8','reports report_preview'),
 ('teachers','Teacher Initials','M3 5h18v14H3z M7 9h10 M7 13h6 M9 19v2 M15 19v2','teachers o_teacher_initials'),
 ('settings','Settings / Import','M12 2v3 M12 19v3 M2 12h3 M19 12h3 M5 5l2 2 M17 17l2 2 M5 19l2-2 M17 7l2-2 M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0z','settings update_credentials import_grades') ] %}
@@ -555,6 +557,7 @@ function setup(marker){const f=marker.closest('form');if(!f)return;const mode=ma
  f.addEventListener('input',e=>{if(fields(f).includes(e.target))markDirty(st,e.target);});
  f.addEventListener('change',e=>{if(fields(f).includes(e.target))markDirty(st,e.target);});
  f.addEventListener('focusout',()=>setTimeout(()=>{if(st.mode==='create'){if(!f.contains(document.activeElement)&&changed(st))save(st);}else if(changed(st)&&valid(st))save(st);},0));
+ for(const el of fields(f).filter(el=>!f.contains(el))){el.addEventListener('input',()=>markDirty(st,el));el.addEventListener('change',()=>markDirty(st,el));el.addEventListener('focusout',()=>{if(changed(st)&&valid(st))save(st);});}
  f.addEventListener('submit',e=>{e.preventDefault();save(st);});
  if(mode==='create')f.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.tagName!=='TEXTAREA'){e.preventDefault();save(st);}});
 }
@@ -573,7 +576,7 @@ window.addEventListener('online',()=>states.forEach(s=>{if(s.mode!=='create'&&ch
 'use strict';
 const catalogue={'O-Level':['S.1','S.2','S.3','S.4'],'A-Level':['S.5','S.6']};
 const sensitive=new Set(['username','new_username','school_email','email','reset_key','password','new_password','current_password','confirm_password']);
-function editableText(el){return el && (el.tagName==='TEXTAREA'||(el.tagName==='INPUT'&&['text','search','tel'].includes(el.type)))&&!el.readOnly&&!el.disabled&&!sensitive.has(el.name)&&!['username','email','current-password','new-password','one-time-code'].includes(el.autocomplete);}
+function editableText(el){return el && !el.hasAttribute('data-ugx') && (el.tagName==='TEXTAREA'||(el.tagName==='INPUT'&&['text','search','tel'].includes(el.type)))&&!el.readOnly&&!el.disabled&&!sensitive.has(el.name)&&!['username','email','current-password','new-password','one-time-code'].includes(el.autocomplete);}
 function uppercase(el){if(!editableText(el))return;const old=el.value, next=old.toUpperCase();if(next===old)return;let start=el.selectionStart,end=el.selectionEnd,dir=el.selectionDirection;el.value=next;try{if(start!==null&&end!==null)el.setSelectionRange(old.slice(0,start).toUpperCase().length,old.slice(0,end).toUpperCase().length,dir||'none');}catch(e){}}
 function refreshClass(form){const level=form.elements.namedItem('level');if(!level)return;const options=catalogue[level.value]||[];for(const sel of form.querySelectorAll('select[name="class_name"],select[name="class"]')){const previous=sel.value, blank=Array.from(sel.options).find(o=>o.value==='');const blankLabel=blank?blank.textContent:'';sel.replaceChildren();if(blankLabel||!options.length)sel.add(new Option(blankLabel||'Select class',''));for(const cls of options)sel.add(new Option(cls,cls));sel.value=options.includes(previous)?previous:(blankLabel||!options.length?'':options[0]);sel.disabled=!options.length;}}
 // Input event runs before auto-save's bubbling handlers; composition is not interrupted.
@@ -599,14 +602,18 @@ def selected_academic_year():
 
 @app.before_request
 def enforce_academic_year():
-    # Dashboard is the only place that changes the session's academic year.
+    # Dashboard and the supplementary report filter can change the session academic year.
     # Never redirect a stale write or download to another year's data.
     if not session.get('logged_in') or request.endpoint == 'dashboard':
         return
-    filters = {'learners', 'marks', 'reports', 'teachers', 'o_teacher_initials', 'import_marks_excel'}
+    filters = {'learners', 'marks', 'reports', 'teachers', 'o_teacher_initials', 'import_marks_excel', 'o_report_extras'}
     year_routes = filters | {'import_learners', 'edit_learner', 'learner_subjects', 'delete_learner', 'marks_import_template', 'report_preview', 'learner_pdf', 'class_pdf', 'export_marks', 'o_report_details'}
     if request.endpoint not in year_routes:
         return
+    if request.endpoint == 'o_report_extras' and request.method == 'GET' and 'year' in request.args:
+        requested_year = request.args.get('year', type=int)
+        if requested_year not in ACADEMIC_YEARS: abort(400, description='Select a valid academic year.')
+        session['academic_year'] = requested_year
     active_year = selected_academic_year()
     supplied = request.form.getlist('year') + request.args.getlist('year')
     if any(str(v).strip() != str(active_year) for v in supplied):
@@ -632,14 +639,14 @@ def academic_year_no_cache(response):
 
 def page(title, body, **ctx):
     ctx.setdefault('active_year', selected_academic_year())
-    if 'years' in ctx and request.endpoint != 'dashboard':
+    if 'years' in ctx and request.endpoint not in ('dashboard','o_report_extras'):
         ctx['years'] = [selected_academic_year()]
     ctx.setdefault('academic_classes', classes_for_level(ctx.get('level') or (ctx['r']['level'] if 'r' in ctx and 'level' in ctx['r'].keys() else '')))
     ctx.setdefault('academic_sets', academic_options('set'))
     with db() as c:
         ctx.setdefault('academic_set_types', dict(c.execute('SELECT set_name,type_name FROM academic_set_types').fetchall()))
     content = render_template_string(body, **ctx)
-    if request.endpoint != 'dashboard':
+    if request.endpoint not in ('dashboard','o_report_extras'):
         content = re.sub(r'<select\b([^>]*\bname=["\']year["\'][^>]*)>(.*?)</select>',
                          lambda m: '<select' + m.group(1) + ' style="background:#eef2f6" title="Change academic year on the dashboard">' + m.group(2) + '</select>',
                          content, flags=re.S)
@@ -1645,7 +1652,7 @@ def reports():
     level = request.args.get('level', 'O-Level'); cls = selected_class(level, request.args.get('class_name')); year = int(request.args.get('year') or selected_academic_year()); term = request.args.get('term', 'TERM 1'); assess = request.args.get('assessment', 'END OF TERM')
     with db() as c:
         ls = c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND year=? ORDER BY first_name,last_name', (level, cls, year)).fetchall()
-    body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}</select></div><div style="align-self:end"><span data-auto="load"></span></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a><a class="btn secondary" href="{{url_for('teachers',level=level,class_name=cls,year=year)}}">Teacher initials</a></div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>LIN</th><th>Level</th><th>Class</th><th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.lin or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a>{% if l.level=="O-Level" %} · <a href="{{url_for('o_report_details',lid=l.id,year=year,term=term,assessment=assess)}}">Edit report details</a>{% endif %}</td></tr>{% endfor %}</table></div></section>'''
+    body = '''<h1>Report cards</h1><section class="panel"><form method="get" class="grid"><div><label>Level</label><select name="level"><option {{'selected' if level=='O-Level'}}>O-Level</option><option {{'selected' if level=='A-Level'}}>A-Level</option></select></div><div><label>Class</label><select name="class_name">{% for x in academic_classes %}<option {{'selected' if cls==x}}>{{x}}</option>{% endfor %}</select></div><div><label>Year</label><select name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div><div><label>Term</label><select name="term">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if term==x}}>{{x}}</option>{% endfor %}</select></div><div><label>O-Level assessment</label><select name="assessment">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if assess==x}}>{{x}}{{' — '+academic_set_types[x] if x in academic_set_types else ''}}</option>{% endfor %}</select></div><div style="align-self:end"><span data-auto="load"></span></div></form></section><section class="panel"><div class="actions"><a class="btn" href="{{url_for('class_pdf',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Generate class PDF ZIP</a><a class="btn secondary" href="{{url_for('export_marks',level=level,class_name=cls,year=year,term=term,assessment=assess)}}">Export class marks CSV</a><a class="btn secondary" href="{{url_for('teachers',level=level,class_name=cls,year=year)}}">Teacher initials</a>{% if level=='O-Level' %}<a class="btn secondary" href="{{url_for('o_report_extras',class_name=cls,year=year,term=term,assessment=assess)}}">Conduct / Fees / Project Work</a>{% endif %}</div><div class="tablewrap"><table><tr><th>Learner</th><th>Admission</th><th>LIN</th><th>Level</th><th>Class</th><th>Report</th></tr>{% for l in ls %}<tr><td>{{l.first_name}} {{l.last_name}}</td><td>{{l.admission_no or ''}}</td><td>{{l.lin or ''}}</td><td>{{l.level}}</td><td>{{l.class_name}}</td><td><a href="{{url_for('learner_pdf',lid=l.id,year=year,term=term,assessment=assess)}}">Download PDF</a> · <a href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assess)}}">Preview</a>{% if l.level=="O-Level" %} · <a href="{{url_for('o_report_details',lid=l.id,year=year,term=term,assessment=assess)}}">Edit report details</a>{% endif %}</td></tr>{% endfor %}</table></div></section>'''
     return page('Report Cards', body, level=level, cls=cls, year=year, years=list(range(2026, 2051)), term=term, assess=assess, ls=ls)
 
 def school_address_lines():
@@ -1765,7 +1772,8 @@ def _make_science_a_level_pdf(l, rows, comment, year, term):
     txt('Signature:..............................................',85,932,18,'Times-Roman')
     txt('Discipline/Conduct: '+str(comment.get('conduct') or ''),85,963,18,'Times-Roman',maxw=430)
     txt('Next term commences on: '+(setting('next_term_date') or '........................'),85,1004,18,'Times-Roman',maxw=455)
-    txt('Fees balance: '+(setting('school_fees_balance') or '................................'),85,1045,18,'Times-Roman',maxw=450)
+    txt('Project Work: '+str(comment.get('project_work') or ''),85,984,18,'Times-Roman',maxw=430)
+    txt('Fees balance: '+(format_ugx(comment.get('fees_balance')) or '................................'),85,1045,18,'Times-Roman',maxw=450)
     txt('Signature',574,974,18,'Times-Roman');txt('........................................',574,1015,18,'Times-Roman');txt('Official Stamp',710,1044,20,'Times-Italic','center')
     fee=setting('school_fees_mobile_money') or setting('fees_mobile_money') or '................................'
     txt('SCHOOL FEES MOBILE MONEY NUMBER-'+fee,512,1070,20,'Times-Bold','center',850)
@@ -1881,7 +1889,8 @@ def _make_arts_a_level_pdf(l, rows, comment, year, term):
     txt('Signature:..............................................',85,932,18,'Times-Roman')
     txt('Discipline/Conduct: '+str(comment.get('conduct') or ''),85,963,18,'Times-Roman',maxw=430)
     txt('Next term commences on: '+(setting('next_term_date') or '........................'),85,1004,18,'Times-Roman',maxw=455)
-    txt('Fees balance: '+(setting('school_fees_balance') or '................................'),85,1045,18,'Times-Roman',maxw=450)
+    txt('Project Work: '+str(comment.get('project_work') or ''),85,984,18,'Times-Roman',maxw=430)
+    txt('Fees balance: '+(format_ugx(comment.get('fees_balance')) or '................................'),85,1045,18,'Times-Roman',maxw=450)
     txt('Signature',574,974,18,'Times-Roman');txt('........................................',574,1015,18,'Times-Roman');txt('Official Stamp',710,1044,20,'Times-Italic','center')
     fee=setting('school_fees_mobile_money') or setting('fees_mobile_money') or '................................'
     txt('SCHOOL FEES MOBILE MONEY NUMBER-'+fee,512,1070,20,'Times-Bold','center',850)
@@ -2063,9 +2072,9 @@ def _make_o_level_pdf(l, rows, meta, year, term, assessment):
         for j in range(n):line(x,950+j*22,x+w,950+j*22,.6)
         c.setDash()
     para(meta['teacher_comment'],96,930,421,69,18,top=True);para(meta['head_comment'],565,930,347,122,18,top=True)
-    txt('Signature:........................................',98,1036,17,'Times-Roman');txt('Discipline/Conduct: '+str(meta['conduct'] or ''),98,1071,18,'Times-Roman',maxw=445)
+    txt('Signature:........................................',98,1036,17,'Times-Roman');txt('Discipline/Conduct: '+(conduct_label(meta['conduct']) or ''),98,1071,18,'Times-Roman',maxw=445)
     txt('Next term commences on: '+(setting('next_term_date') or '........................'),98,1100,18,'Times-Roman',maxw=453)
-    txt('Fees balance: '+(meta['fees_balance'] or setting('school_fees_balance') or '........................'),98,1130,18,'Times-Roman',maxw=445)
+    txt('Fees balance: '+(format_ugx(meta['fees_balance']) or '........................'),98,1130,18,'Times-Roman',maxw=445)
     txt('Signature',567,1076,18,'Times-Roman');txt('................................................',567,1115,18,'Times-Roman');txt('Official Stamp',705,1131,18,'Times-Italic','center')
     txt('SCHOOL FEES MOBILE MONEY NUMBER-'+(setting('school_fees_mobile_money') or setting('fees_mobile_money') or '........................'),512,1151,18,'Times-Bold','center',835)
     gx=[96,240,297,439,902]; gy=[1158,1185,1218,1251,1284,1317,1352]
@@ -2087,14 +2096,123 @@ def o_report_details(lid):
         l=c.execute("SELECT * FROM learners WHERE id=? AND level='O-Level' AND active=1 AND year=?",(lid,year)).fetchone()
         if not l: abort(404)
         if request.method=='POST':
-            vals=[request.form.get(k,'').strip().upper() for k in ('result','project_work','fees_balance','teacher_comment','head_comment','conduct')]
+            result,teacher,head=[request.form.get(k,'').strip().upper() for k in ('result','teacher_comment','head_comment')]
             aid=ensure_assessment('O-Level',l['class_name'],year,term,assessment)
-            c.execute('INSERT INTO o_report_details VALUES(?,?,?,?,?,?,?) ON CONFLICT(learner_id,year,term,assessment) DO UPDATE SET result=excluded.result,project_work=excluded.project_work,fees_balance=excluded.fees_balance',(lid,year,term,assessment,*vals[:3]))
-            c.execute('INSERT INTO comments(learner_id,assessment_id,teacher_comment,head_comment,conduct) VALUES(?,?,?,?,?) ON CONFLICT(learner_id,assessment_id) DO UPDATE SET teacher_comment=excluded.teacher_comment,head_comment=excluded.head_comment,conduct=excluded.conduct',(lid,aid,*vals[3:]))
+            c.execute('INSERT INTO o_report_details(learner_id,year,term,assessment,result) VALUES(?,?,?,?,?) ON CONFLICT(learner_id,year,term,assessment) DO UPDATE SET result=excluded.result',(lid,year,term,assessment,result))
+            c.execute('INSERT INTO comments(learner_id,assessment_id,teacher_comment,head_comment) VALUES(?,?,?,?) ON CONFLICT(learner_id,assessment_id) DO UPDATE SET teacher_comment=excluded.teacher_comment,head_comment=excluded.head_comment',(lid,aid,teacher,head))
             flash('Report details saved.')
             return redirect(url_for('report_preview',lid=lid,year=year,term=term,assessment=assessment))
     _,_,meta=_o_report_data(lid,year,term,assessment)
-    return page('O-Level report details','''<h1>O-Level report details</h1><section class="panel"><h3>{{l.first_name}} {{l.last_name}} — {{term}} {{year}} — {{assessment}}</h3><form method="post"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="term" value="{{term}}"><input type="hidden" name="assessment" value="{{assessment}}">{% for k,label in fields %}<label>{{label}}</label>{% if k.endswith('comment') %}<textarea name="{{k}}">{{meta[k]}}</textarea>{% else %}<input name="{{k}}" value="{{meta[k]}}">{% endif %}{% endfor %}<div class="actions"><span data-auto="edit"></span><a class="btn secondary" href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assessment)}}">Preview report</a></div></form></section>''',l=l,year=year,term=term,assessment=assessment,meta=meta,fields=[('result','Result'),('project_work','Project Work'),('fees_balance','Fees balance'),('teacher_comment',"Class Teacher’s Remarks"),('head_comment',"Head Teacher’s Remarks"),('conduct','Discipline / Conduct')])
+    return page('O-Level report details','''<h1>O-Level report details</h1><section class="panel"><h3>{{l.first_name}} {{l.last_name}} — {{term}} {{year}} — {{assessment}}</h3><form method="post"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="term" value="{{term}}"><input type="hidden" name="assessment" value="{{assessment}}">{% for k,label in fields %}<label>{{label}}</label>{% if k.endswith('comment') %}<textarea name="{{k}}">{{meta[k]}}</textarea>{% else %}<input name="{{k}}" value="{{meta[k]}}">{% endif %}{% endfor %}<div class="actions"><span data-auto="edit"></span><a class="btn secondary" href="{{url_for('o_report_extras',class_name=l.class_name,year=year,term=term,assessment=assessment)}}">Conduct / Fees / Project Work</a><a class="btn secondary" href="{{url_for('report_preview',lid=l.id,year=year,term=term,assessment=assessment)}}">Preview report</a></div></form></section>''',l=l,year=year,term=term,assessment=assessment,meta=meta,fields=[('result','Result'),('teacher_comment',"Class Teacher’s Remarks"),('head_comment',"Head Teacher’s Remarks")])
+
+
+# O-Level supplementary report entries. Retain the existing assessment-specific
+# storage so historical records remain compatible and other remarks are untouched.
+CONDUCT_CHOICES = ('Very Good', 'Good', 'Fair', 'Poor')
+PROJECT_GRADES = ('A', 'B', 'C', 'D', 'E')
+
+def conduct_label(value):
+    value = str(value or '').strip()
+    return next((x for x in CONDUCT_CHOICES if x.casefold()==value.casefold()), value)
+
+def parse_ugx(value):
+    value = str(value if value is not None else '').strip()
+    if not value:
+        return ''
+    value = re.sub(r'^UGX\s*\.?\s*', '', value, flags=re.I)
+    value = re.sub(r'\s*/=\s*$', '', value).strip()
+    if not re.fullmatch(r'(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)', value):
+        raise ValueError('Enter a whole, non-negative amount in Uganda shillings.')
+    digits = value.replace(',', '')
+    if len(digits)>15:
+        raise ValueError('Fees balance is too large.')
+    return str(int(digits))
+
+def format_ugx(value):
+    try:
+        amount = parse_ugx(value)
+        return f'Ugx. {int(amount):,}/=' if amount else ''
+    except ValueError:
+        # Do not silently discard older manually entered values.
+        return str(value or '').strip()
+
+def ugx_input(value):
+    try:
+        amount = parse_ugx(value)
+        return f'{int(amount):,}' if amount else ''
+    except ValueError:
+        return str(value or '').strip()
+
+@app.route('/reports/supplementary', methods=['GET','POST'])
+@login_required
+def o_report_extras():
+    year = selected_academic_year()
+    level = request.values.get('level','')
+    cls = request.values.get('class_name','')
+    classes = classes_for_level(level)
+    term = request.values.get('term','TERM 1')
+    sets = academic_options('set')
+    assessment = request.values.get('assessment', 'END OF TERM' if 'END OF TERM' in sets else (sets[0] if sets else ''))
+    ready = bool(level in LEVEL_CLASSES and cls in classes and term in ('TERM 1','TERM 2','TERM 3') and assessment in sets)
+    if request.method == 'POST' and not ready:
+        abort(400, description='Choose a valid level, class, term and assessment.')
+    if cls not in classes: cls = ''
+    back = url_for('o_report_extras', level=level, class_name=cls, year=year, term=term, assessment=assessment)
+    if request.method=='POST':
+        lid=request.form.get('learner_id',type=int)
+        keys=set(request.form) & {'conduct','project_work','fees_balance'}
+        with db() as c:
+            learner=c.execute("SELECT id FROM learners WHERE id=? AND active=1 AND level=? AND class_name=? AND year=?",(lid,level,cls,year)).fetchone()
+        if not learner or not keys:
+            abort(400, description='Invalid learner or report fields.')
+        try:
+            values={}
+            if 'conduct' in keys:
+                values['conduct']=conduct_label(request.form['conduct'])
+                if values['conduct'] and values['conduct'] not in CONDUCT_CHOICES:
+                    raise ValueError('Select a valid conduct rating.')
+            if 'project_work' in keys:
+                values['project_work']=request.form['project_work'].strip().upper()
+                if values['project_work'] and values['project_work'] not in PROJECT_GRADES:
+                    raise ValueError('Select a valid project work grade.')
+            if 'fees_balance' in keys:
+                values['fees_balance']=parse_ugx(request.form['fees_balance'])
+        except ValueError as exc:
+            flash(str(exc)); return redirect(back)
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            if 'conduct' in values:
+                c.execute('INSERT OR IGNORE INTO assessments(level,class_name,year,term,assessment) VALUES(?,?,?,?,?)',(level,cls,year,term,assessment))
+                aid=c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?',(level,cls,year,term,assessment)).fetchone()[0]
+                c.execute('INSERT INTO comments(learner_id,assessment_id,conduct) VALUES(?,?,?) ON CONFLICT(learner_id,assessment_id) DO UPDATE SET conduct=excluded.conduct',(lid,aid,values['conduct']))
+            for field in ('project_work','fees_balance'):
+                if field in values:
+                    c.execute(f'INSERT INTO o_report_details(learner_id,year,term,assessment,{field}) VALUES(?,?,?,?,?) ON CONFLICT(learner_id,year,term,assessment) DO UPDATE SET {field}=excluded.{field}',(lid,year,term,assessment,values[field]))
+        flash('Report details saved.')
+        return redirect(back)
+    with db() as c:
+        rows=c.execute('''SELECT l.id,l.first_name,l.last_name,l.lin,COALESCE(co.conduct,'') AS conduct,COALESCE(d.project_work,'') AS project_work,COALESCE(d.fees_balance,'') AS fees_balance
+            FROM learners l LEFT JOIN assessments a ON a.level=l.level AND a.class_name=l.class_name AND a.year=l.year AND a.term=? AND a.assessment=?
+            LEFT JOIN comments co ON co.learner_id=l.id AND co.assessment_id=a.id
+            LEFT JOIN o_report_details d ON d.learner_id=l.id AND d.year=l.year AND d.term=? AND d.assessment=?
+            WHERE l.active=1 AND l.level=? AND l.class_name=? AND l.year=? ORDER BY l.first_name COLLATE NOCASE,l.last_name COLLATE NOCASE,l.id''',(term,assessment,term,assessment,level,cls,year)).fetchall() if ready else []
+    return page('Conduct / Fees / Project Work', r'''<h1>Conduct / Fees / Project Work</h1>
+<section class="panel"><form method="get" action="{{url_for('o_report_extras')}}" class="grid">
+<div><label for="extra-year">Academic year</label><select id="extra-year" name="year">{% for y in years %}<option value="{{y}}" {{'selected' if y==year}}>{{y}}</option>{% endfor %}</select></div>
+<div><label for="extra-level">Level</label><select id="extra-level" name="level"><option value="">Select level</option>{% for x in ['O-Level','A-Level'] %}<option value="{{x}}" {{'selected' if x==level}}>{{x}}</option>{% endfor %}</select></div>
+<div><label for="extra-class">Class</label><select id="extra-class" name="class_name" {{'disabled' if not classes}}><option value="">Select class</option>{% for x in classes %}<option value="{{x}}" {{'selected' if x==cls}}>{{x}}</option>{% endfor %}</select></div>
+<div><label>Term</label><select name="term">{% for x in ['TERM 1','TERM 2','TERM 3'] %}<option {{'selected' if x==term}}>{{x}}</option>{% endfor %}</select></div>
+<div><label>Assessment</label><select name="assessment">{% for x in academic_sets %}<option value="{{x}}" {{'selected' if x==assessment}}>{{x}}</option>{% endfor %}</select></div><span data-auto="load"></span></form><p class="muted">Academic year applies throughout the system. Select a level and class to load learners automatically.</p></section>
+{% if ready %}<section class="panel"><h3>{{level}} — {{cls}} — {{year}} — {{term}} — {{assessment}}</h3><p class="muted">{{rows|length}} learner(s). Changes save automatically. Enter fees as whole shillings, for example 400000.</p>
+<style>.extra-table{min-width:860px;width:100%;border-collapse:collapse}.extra-table th,.extra-table td{border:1px solid #d7e0e8;padding:8px;vertical-align:middle}.extra-table th{white-space:nowrap}.extra-table select{min-width:100px;width:100%;margin:0}.extra-table .ugx-field{display:flex;align-items:center;gap:5px;white-space:nowrap}.extra-table .ugx-field input{min-width:100px;width:100%;text-transform:none;margin:0}.extra-table .save-state{font-size:11px;min-width:105px}.extra-table .save-state a{display:block;margin-top:5px}.extra-table .learner-name{min-width:175px}.extra-table .num{text-align:center}.extra-table td form{margin:0}</style>
+{% if rows %}<div class="tablewrap" style="overflow-x:auto"><table class="extra-table"><thead><tr><th scope="col">NO.</th><th scope="col">LEARNER'S NAME</th><th scope="col">CONDUCT</th><th scope="col">PROJECT WORK</th><th scope="col">FEES BALANCE</th><th scope="col">STATUS</th></tr></thead><tbody>
+{% for r in rows %}<tr><td class="num">{{loop.index}}</td><td class="learner-name"><strong>{{r.first_name}} {{r.last_name}}</strong></td>
+<td><select form="extra-{{r.id}}" aria-label="Conduct for {{r.first_name}} {{r.last_name}}" name="conduct"><option value="">Select</option>{% if r.conduct and conduct_label(r.conduct) not in conducts %}<option selected value="{{r.conduct}}">{{r.conduct}} (existing)</option>{% endif %}{% for x in conducts %}<option value="{{x}}" {{'selected' if conduct_label(r.conduct)==x}}>{{x}}</option>{% endfor %}</select></td>
+<td><select form="extra-{{r.id}}" aria-label="Project work for {{r.first_name}} {{r.last_name}}" name="project_work"><option value="">Select</option>{% if r.project_work and r.project_work.upper() not in grades %}<option selected value="{{r.project_work}}">{{r.project_work}} (existing)</option>{% endif %}{% for x in grades %}<option value="{{x}}" {{'selected' if r.project_work.upper()==x}}>{{x}}</option>{% endfor %}</select></td>
+<td><div class="ugx-field"><span>Ugx.</span><input form="extra-{{r.id}}" aria-label="Fees balance for {{r.first_name}} {{r.last_name}}" name="fees_balance" data-ugx inputmode="numeric" autocomplete="off" value="{{ugx_input(r.fees_balance)}}" placeholder="400,000" pattern="(?:[0-9]{1,15}|[0-9]{1,3}(?:,[0-9]{3}){1,4})"><span>/=</span></div></td>
+<td class="save-state"><form id="extra-{{r.id}}" method="post" action="{{back}}"><input type="hidden" name="year" value="{{year}}"><input type="hidden" name="level" value="{{level}}"><input type="hidden" name="class_name" value="{{cls}}"><input type="hidden" name="term" value="{{term}}"><input type="hidden" name="assessment" value="{{assessment}}"><input type="hidden" name="learner_id" value="{{r.id}}"><span data-auto="edit" data-partial="1"></span></form><a href="{{url_for('report_preview',lid=r.id,year=year,term=term,assessment=assessment)}}">Preview report</a></td></tr>{% endfor %}
+</tbody></table></div>{% else %}<p>No learners in this class for the selected academic year.</p>{% endif %}</section>{% endif %}
+<script>(function(){document.querySelectorAll('input[data-ugx]').forEach(function(el){el.addEventListener('input',function(){const raw=el.value;if(!/^[0-9,]*$/.test(raw))return;const position=el.selectionStart;const remaining=raw.slice(position).replace(/[^0-9]/g,'').length;let digits=raw.replace(/,/g,'');if(digits.length>15)return;if(digits)digits=digits.replace(/^0+(?=\d)/,'');const next=digits.replace(/\B(?=(\d{3})+(?!\d))/g,',');if(next===raw)return;el.value=next;let i=next.length,n=remaining;while(i>0&&n>0){i--;if(/\d/.test(next[i]))n--;}try{el.setSelectionRange(i,i);}catch(e){}});});})();</script>''',level=level,year=year,years=ACADEMIC_YEARS,classes=classes,cls=cls,term=term,assessment=assessment,rows=rows,ready=ready,back=back,conducts=CONDUCT_CHOICES,grades=PROJECT_GRADES,conduct_label=conduct_label,ugx_input=ugx_input)
 
 def teacher_initials_classes(c, level, year):
     """The same standard class catalogue is used on every screen."""
@@ -2257,6 +2375,8 @@ def make_pdf(lid, year, term, assessment):
         meta_lines.append(f"Discipline/Conduct: {comment['conduct']}")
     else:
         meta_lines.append("Discipline/Conduct: ____________________________")
+    meta_lines.append('Project Work: '+str(comment.get('project_work') or '____________'))
+    meta_lines.append('Fees balance: '+(format_ugx(comment.get('fees_balance')) or '____________'))
     story += [
         t,
         Spacer(1, 10),
