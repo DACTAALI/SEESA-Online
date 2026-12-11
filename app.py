@@ -1,8 +1,10 @@
 """SEESA Report Card Manager - browser edition."""
 import os, io, csv, sqlite3, shutil, secrets, tempfile, re
 from datetime import date, datetime
-from functools import wraps
-from flask import Flask, request, redirect, url_for, session, flash, send_file, Response, render_template_string, abort, jsonify, get_flashed_messages, g
+from functools import wraps, lru_cache
+from contextlib import nullcontext
+from bisect import bisect_right
+from flask import Flask, request, redirect, url_for, session, flash, send_file, Response, render_template, abort, jsonify, get_flashed_messages, g
 from werkzeug.security import generate_password_hash, check_password_hash
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -77,14 +79,51 @@ CREATE TABLE IF NOT EXISTS comments(id INTEGER PRIMARY KEY AUTOINCREMENT,learner
 CREATE TABLE IF NOT EXISTS teachers5_t2(id INTEGER PRIMARY KEY AUTOINCREMENT,subject_name TEXT NOT NULL UNIQUE,initials TEXT NOT NULL DEFAULT '');
 '''
 
+# Keep independent transactions and close connections deterministically.
+class _DatabaseConnection(sqlite3.Connection):
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 def db():
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
-    c = sqlite3.connect(DB_PATH, timeout=30)
+    c = sqlite3.connect(DB_PATH, timeout=30, factory=_DatabaseConnection)
     c.row_factory = sqlite3.Row
     c.execute('PRAGMA foreign_keys=ON')
-    c.execute('PRAGMA busy_timeout=30000')
-    c.execute('PRAGMA journal_mode=WAL')
     return c
+
+
+def initialize_database_performance():
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    # WAL is persistent; setting it on every connection creates needless work.
+    with db() as c:
+        c.execute('PRAGMA journal_mode=WAL').fetchone()
+
+
+def create_performance_indexes():
+    with db() as c:
+        c.executescript("""
+        CREATE INDEX IF NOT EXISTS ix_fast_roster ON learners(year,active,level,class_name,first_name COLLATE NOCASE,last_name COLLATE NOCASE,id);
+        CREATE INDEX IF NOT EXISTS ix_fast_lin_year ON learners(lin,year);
+        CREATE INDEX IF NOT EXISTS ix_fast_marks_assessment ON marks(assessment_id,subject_id,learner_id);
+        CREATE INDEX IF NOT EXISTS ix_fast_absences_assessment ON o_exam_absences(assessment_id,subject_id,learner_id,paper);
+        CREATE INDEX IF NOT EXISTS ix_fast_subject_members ON learner_subjects(subject_id,learner_id);
+        CREATE INDEX IF NOT EXISTS ix_fast_initials_year ON o_report_initials(year,class_name,term,subject_id);
+        CREATE INDEX IF NOT EXISTS ix_fast_comments_assessment ON comments(assessment_id,learner_id);
+        """)
+        c.execute('PRAGMA optimize')
+
+
+@lru_cache(maxsize=64)
+def _compiled_template(source):
+    return app.jinja_env.from_string(source)
+
+
+def render_template_string(source, **context):
+    # Cache template code only, not rendered pages or learner information.
+    return render_template(_compiled_template(source), **context)
 
 def init_db():
     with db() as c:
@@ -293,7 +332,7 @@ def grade_for(learner, subject, mark):
             equivalents.update(''.join(p)+(match.group(2) or '') for p in permutations(match.group(1)))
     placeholders=','.join('?' for _ in equivalents)
     with db() as c:
-        rules = c.execute(f"""SELECT * FROM grade_rules WHERE level=? AND min_mark<=? AND (subject='' OR UPPER(subject)=?) AND (combination='' OR UPPER(combination) IN ({placeholders})) ORDER BY (subject<>'') DESC,(combination<>'') DESC,(UPPER(combination)=?) DESC,priority DESC,min_mark DESC""", (learner['level'], mark, subject.strip().upper(), *sorted(equivalents), combo)).fetchall()
+        rules = c.execute(f"""SELECT * FROM grade_rules WHERE level=? AND min_mark<=? AND (subject='' OR UPPER(subject)=?) AND (combination='' OR UPPER(combination) IN ({placeholders})) ORDER BY (subject<>'') DESC,(combination<>'') DESC,(UPPER(combination)=?) DESC,priority DESC,min_mark DESC LIMIT 1""", (learner['level'], mark, subject.strip().upper(), *sorted(equivalents), combo)).fetchall()
     if rules:
         r = rules[0]
         return r['grade'], r['description'], r['points']
@@ -489,6 +528,10 @@ def report_data(lid, year, term, assessment):
             subs += [x for x in all_active_subs if x['id'] in selected_ids and x['id'] not in included]
         rows = []
         assigned_initials = teacher_initials_for(c, l['level'], l['class_name'], year, term)
+        assessment_ids = {r['assessment']: r['id'] for r in c.execute('SELECT id,assessment FROM assessments WHERE level=? AND class_name=? AND year=? AND term=?', (l['level'],l['class_name'],year,term))}
+        relevant_sets = ('MID TERM','END OF TERM') if l['level']=='A-Level' else (assessment,)
+        wanted_ids = [assessment_ids[a] for a in relevant_sets if a in assessment_ids]
+        marks_by_key = {(r['assessment_id'],r['subject_id']): r for r in c.execute('SELECT * FROM marks WHERE learner_id=? AND assessment_id IN ('+','.join('?' for _ in wanted_ids)+')',(lid,*wanted_ids))} if wanted_ids else {}
         for s in subs:
             details = []
             offered = selected_ids is None or s['id'] in selected_ids
@@ -501,8 +544,7 @@ def report_data(lid, year, term, assessment):
                 mid = None
                 end = None
                 for comp in ('MID TERM', 'END OF TERM'):
-                    ar = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?', (l['level'], l['class_name'], year, term, comp)).fetchone()
-                    mr = c.execute('SELECT * FROM marks WHERE learner_id=? AND subject_id=? AND assessment_id=?', (lid, s['id'], ar['id'])).fetchone() if ar else None
+                    mr = marks_by_key.get((assessment_ids.get(comp),s['id']))
                     if comp == 'MID TERM': mid = mr
                     else: end = mr
                 count = max(1, min(3, int(s['paper_count'] or 1)))
@@ -525,8 +567,7 @@ def report_data(lid, year, term, assessment):
                 g, d, p = uneb_result(s['name'], [x[3] for x in details if x[3] is not None]) if total is not None else ('', '', None)
                 if not g and total is not None: g, d, p = grade_for(l, s['name'], total)
             else:
-                aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?', (l['level'], l['class_name'], year, term, assessment)).fetchone()
-                mr = c.execute('SELECT * FROM marks WHERE learner_id=? AND subject_id=? AND assessment_id=?', (lid, s['id'], aid['id'])).fetchone() if aid else None
+                mr = marks_by_key.get((assessment_ids.get(assessment),s['id']))
                 vals = [mr[f'paper{i}'] for i in range(1, effective_paper_count(l['level'],l['class_name'],s) + 1) if mr and mr[f'paper{i}'] is not None]
                 total = sum(vals) / len(vals) if vals else None
                 details = []
@@ -539,8 +580,8 @@ def report_data(lid, year, term, assessment):
                 key = o_key(s['name'])
                 row.update(offered=True, grading_subject=s['name'], subject_type=subject_types.get(s['id'], 'subsidiary' if key in A_GP_KEYS | A_MATH_KEYS | A_ICT_KEYS else 'principal'))
             rows.append(row)
-        aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?', (l['level'], l['class_name'], year, term, assessment)).fetchone()
-        comment = c.execute('SELECT * FROM comments WHERE learner_id=? AND assessment_id=?', (lid, aid['id'])).fetchone() if aid else None
+        aid = assessment_ids.get(assessment)
+        comment = c.execute('SELECT * FROM comments WHERE learner_id=? AND assessment_id=?', (lid, aid)).fetchone() if aid else None
         total_points = get_total_points(*(r['grade'] for r in rows))
         conduct = (comment['conduct'] or '') if comment else ''
         teacher = (comment['teacher_comment'] or comment['class_teacher'] or '') if comment else ''
@@ -945,6 +986,7 @@ O_CORE = {
     'History': ('history','historyandpoliticaleducation','historypoliticaleducation','historyandpoliticaled'),
     'Physical Education': ('physicaleducation','pe'), 'Entrepreneurship': ('entrepreneurship','entrepreneurshipeducation','ent')
 }
+@lru_cache(maxsize=2048)
 def o_key(name):
     return ''.join(ch for ch in name.casefold() if ch.isalnum())
 
@@ -1592,6 +1634,7 @@ def import_marks_excel():
                     pending = {}
                     pending_rows = {}
                     duplicate_keys = set()
+                    subject_lookup = {}
                     for n, row in enumerate(rows, 2):
                         if ws.max_row: processing_step(5+int(45*min(n,ws.max_row)/max(1,ws.max_row)),"Validating Excel marks")
                         if not any(value(row, 'PAPER '+str(i)) is not None and str(value(row, 'PAPER '+str(i))).strip() for i in range(1,4)): continue
@@ -1613,7 +1656,10 @@ def import_marks_excel():
                                 lid = int(str(raw).strip()) if not isinstance(raw, float) else int(raw) if raw.is_integer() else -1
                                 if lid not in learners: raise ValueError('Learner ID is not registered in the selected class, level and year.')
                                 if name and lid not in by_name.get(name, set()): raise ValueError('Learner ID and name do not match.')
-                            s = marks_import_subject(value(row, 'SUBJECT'), subjects, level)
+                            subject_label = str(value(row,'SUBJECT') or '').strip()
+                            if subject_label not in subject_lookup:
+                                subject_lookup[subject_label]=marks_import_subject(subject_label,subjects,level)
+                            s = subject_lookup[subject_label]
                             vals = []
                             for i in range(1, 4):
                                 v = value(row, 'PAPER ' + str(i))
@@ -1642,16 +1688,22 @@ def import_marks_excel():
                     if not pending: raise ValueError('No valid marks were found. No marks were changed.')
                     c.execute('INSERT OR IGNORE INTO assessments(level,class_name,year,term,assessment) VALUES(?,?,?,?,?)', (level,cls,int(year),term,assess))
                     aid = c.execute('SELECT id FROM assessments WHERE level=? AND class_name=? AND year=? AND term=? AND assessment=?',(level,cls,int(year),term,assess)).fetchone()[0]
+                    batches={}; absent_add=[]; absent_remove=[]
                     for i,((lid,sid),vals) in enumerate(pending.items(),1):
-                        processing_step(50+int(40*i/max(1,len(pending))),"Saving imported marks")
-                        for paper,value in enumerate(vals,1):
-                            if value is None: continue
-                            col='paper'+str(paper)
-                            c.execute(f'INSERT INTO marks(learner_id,subject_id,assessment_id,{col}) VALUES(?,?,?,?) ON CONFLICT(learner_id,subject_id,assessment_id) DO UPDATE SET {col}=excluded.{col}',(lid,sid,aid,None if value=='ABS' else value))
-                            if level=='O-Level':
-                                key=(lid,sid,aid,paper)
-                                if value=='ABS': c.execute('INSERT OR IGNORE INTO o_exam_absences VALUES(?,?,?,?)',key)
-                                else: c.execute('DELETE FROM o_exam_absences WHERE learner_id=? AND subject_id=? AND assessment_id=? AND paper=?',key)
+                        processing_step(50+int(15*i/max(1,len(pending))),"Preparing validated marks")
+                        papers=tuple(i for i,v in enumerate(vals,1) if v is not None)
+                        batches.setdefault(papers,[]).append((lid,sid,aid,*(None if vals[i-1]=='ABS' else vals[i-1] for i in papers)))
+                        if level=='O-Level':
+                            for paper in papers:
+                                (absent_add if vals[paper-1]=='ABS' else absent_remove).append((lid,sid,aid,paper))
+                    for papers,records in batches.items():
+                        cols=['paper'+str(i) for i in papers]
+                        sql='INSERT INTO marks(learner_id,subject_id,assessment_id,'+','.join(cols)+') VALUES('+','.join('?' for _ in range(3+len(cols)))+') ON CONFLICT(learner_id,subject_id,assessment_id) DO UPDATE SET '+','.join(col+'=excluded.'+col for col in cols)
+                        c.executemany(sql,records)
+                    processing_step(82,"Saving marks and absences")
+                    if absent_add: c.executemany('INSERT OR IGNORE INTO o_exam_absences VALUES(?,?,?,?)',absent_add)
+                    if absent_remove: c.executemany('DELETE FROM o_exam_absences WHERE learner_id=? AND subject_id=? AND assessment_id=? AND paper=?',absent_remove)
+                    processing_step(90,"Marks saved")
                 imported_count = len(pending)
                 if level=='O-Level':
                     try:
@@ -2355,12 +2407,13 @@ def sync_annual_promotions(cls, year, term, assessment):
         c.execute('BEGIN IMMEDIATE')
         roster=c.execute("SELECT * FROM learners WHERE year=? AND level='O-Level' AND class_name=? AND active=1 ORDER BY id",(year,cls)).fetchall()
         if not roster: return notices
-        results=_o_report_data(roster[0]['id'],year,'TERM 3','END OF TERM',results_only=True) or {}
+        results=_o_report_data(roster[0]['id'],year,'TERM 3','END OF TERM',results_only=True,connection=c) or {}
+        logged={r[0] for r in c.execute('SELECT source_id FROM annual_promotion_log WHERE source_year=?',(year,))}
+        catalogue=o_catalog(c) if next_level=='O-Level' else []
         for i,l in enumerate(roster,1):
             promotion_processing_step(i,len(roster))
             lid=l['id']; result=str(results.get(lid,'')); name=(l['first_name']+' '+(l['last_name'] or '')).strip()
-            prior=c.execute('SELECT * FROM annual_promotion_log WHERE source_id=? AND source_year=?',(lid,year)).fetchone()
-            if prior:
+            if lid in logged:
                 if result=='4': notices.append(name+': result now advises repetition; review the already-created next-year registration manually.')
                 continue
             if result not in ('1','2','3'): continue
@@ -2381,7 +2434,6 @@ def sync_annual_promotions(cls, year, term, assessment):
                     # Rebuild target compulsory subjects and retain only the previous electives.
                     previous_required=set(O_CORE if o_junior(cls) else list(O_CORE)[:7])
                     target_required=set(O_CORE if o_junior(target) else list(O_CORE)[:7])
-                    catalogue=o_catalog(c)
                     source_ids={r[0] for r in c.execute('SELECT subject_id FROM learner_subjects WHERE learner_id=?',(lid,))}
                     if not source_ids:
                         source_ids={r[0] for r in c.execute("SELECT DISTINCT m.subject_id FROM marks m JOIN assessments a ON a.id=m.assessment_id WHERE m.learner_id=? AND a.year=? AND a.term='TERM 3' AND a.assessment IN ('MID TERM','END OF TERM')",(lid,year))}
@@ -2407,8 +2459,8 @@ def sync_annual_promotions(cls, year, term, assessment):
     return notices
 
 
-def _o_report_data(lid, year, term, assessment, results_only=False, class_cache=None):
-    with db() as c:
+def _o_report_data(lid, year, term, assessment, results_only=False, class_cache=None, connection=None):
+    with (nullcontext(connection) if connection is not None else db()) as c:
         l=c.execute("SELECT * FROM learners WHERE id=? AND level='O-Level' AND active=1 AND year=?",(lid,year)).fetchone()
         if not l: return None
         cls=l['class_name']
@@ -2429,9 +2481,11 @@ def _o_report_data(lid, year, term, assessment, results_only=False, class_cache=
             if class_cache is not None: class_cache[cache_key]=snapshot
         else:
             roster,subjects,chosen,sets,scores,absences,initials=snapshot
-        aid=c.execute("SELECT id FROM assessments WHERE level='O-Level' AND class_name=? AND year=? AND term=? AND assessment=?",(cls,year,term,assessment)).fetchone()
-        comment=c.execute('SELECT * FROM comments WHERE learner_id=? AND assessment_id=?',(lid,aid[0])).fetchone() if aid else None
-        meta=c.execute('SELECT * FROM o_report_details WHERE learner_id=? AND year=? AND term=? AND assessment=?',(lid,year,term,assessment)).fetchone()
+        comment=meta=None
+        if not results_only:
+            aid=c.execute("SELECT id FROM assessments WHERE level='O-Level' AND class_name=? AND year=? AND term=? AND assessment=?",(cls,year,term,assessment)).fetchone()
+            comment=c.execute('SELECT * FROM comments WHERE learner_id=? AND assessment_id=?',(lid,aid[0])).fetchone() if aid else None
+            meta=c.execute('SELECT * FROM o_report_details WHERE learner_id=? AND year=? AND term=? AND assessment=?',(lid,year,term,assessment)).fetchone()
     byid={s['id']:s for s in subjects}
     required=set(O_CORE if o_junior(cls) else list(O_CORE)[:7])
     offered_key=('offered',cache_key)
@@ -2474,7 +2528,12 @@ def _o_report_data(lid, year, term, assessment, results_only=False, class_cache=
         averages={r['id']:average(r['id']) for r in roster}
         if class_cache is not None: class_cache[averages_key]=averages
     avg=averages[lid]
-    pos=1+sum(v is not None and v>avg+1e-8 for v in averages.values()) if avg is not None else None
+    rank_key=('sorted_averages',cache_key)
+    ranked=class_cache.get(rank_key) if class_cache is not None else None
+    if ranked is None:
+        ranked=sorted(v for v in averages.values() if v is not None)
+        if class_cache is not None: class_cache[rank_key]=ranked
+    pos=1+len(ranked)-bisect_right(ranked,avg+1e-8) if avg is not None else None
     ids=offered(lid); rows=[]; used=set()
     for code,name,aliases in O_REPORT_SUBJECTS:
         candidates=[s for s in subjects if o_key(s['name']) in aliases and s['id'] not in used]
@@ -2907,7 +2966,7 @@ def _report_preview_images(pdf_bytes):
                 try:
                     with bitmap.to_pil().copy() as image:
                         buffer = io.BytesIO()
-                        image.save(buffer, format='PNG')
+                        image.save(buffer, format='PNG', compress_level=3)
                         images.append(base64.b64encode(buffer.getvalue()).decode('ascii'))
                 finally:
                     bitmap.close()
@@ -3077,7 +3136,12 @@ def processing_status(token):
 
 def build_class_report_file(token,owner,learners,level,cls,year,term,assessment,stream):
     path=_PROGRESS_DIR/(token+'.pdf'); part=_PROGRESS_DIR/(token+'.part')
-    def progress(pct,msg): _write_progress(token,owner,pct,msg)
+    last_pct=-1
+    def progress(pct,msg):
+        nonlocal last_pct
+        if pct!=last_pct:
+            _write_progress(token,owner,pct,msg)
+            last_pct=pct
     try:
         progress(1,'Checking class and promotional status')
         if level=='O-Level': sync_annual_promotions(cls,year,term,assessment)
@@ -3166,12 +3230,18 @@ def export_marks():
         learners=c.execute('SELECT * FROM learners WHERE active=1 AND level=? AND class_name=? AND year=?',(level,cls,y)).fetchall()
         results=_o_report_data(learners[0]['id'],y,term,ass,results_only=True) if level=='O-Level' and learners else {}
         absences={(r['learner_id'],r['subject_id'],r['paper']) for r in c.execute('SELECT learner_id,subject_id,paper FROM o_exam_absences WHERE assessment_id=?',(aid,))} if level=='O-Level' else set()
+        subjects=c.execute('SELECT * FROM subjects WHERE level=? AND active=1',(level,)).fetchall()
+        marks_by_key={(r['learner_id'],r['subject_id']):r for r in c.execute('SELECT * FROM marks WHERE assessment_id=?',(aid,))}
+        registrations={}
+        if level=='O-Level':
+            for r in c.execute('SELECT ls.learner_id,ls.subject_id FROM learner_subjects ls JOIN subjects s ON s.id=ls.subject_id JOIN learners l ON l.id=ls.learner_id WHERE s.level=? AND l.level=? AND l.class_name=? AND l.year=? AND l.active=1',(level,level,cls,y)):
+                registrations.setdefault(r['learner_id'],set()).add(r['subject_id'])
+        required = set(O_CORE if o_junior(cls) else list(O_CORE)[:7])
         for i,l in enumerate(learners,1):
             processing_step(5+int(90*i/max(1,len(learners))),"Exporting class marks")
-            registered = {r[0] for r in c.execute('SELECT ls.subject_id FROM learner_subjects ls JOIN subjects s ON s.id=ls.subject_id WHERE ls.learner_id=? AND s.level=?',(l['id'],level))} if level=='O-Level' else set()
-            required = set(O_CORE if o_junior(cls) else list(O_CORE)[:7])
-            for s in c.execute('SELECT * FROM subjects WHERE level=? AND active=1', (level,)):
-                m = c.execute('SELECT * FROM marks WHERE learner_id=? AND subject_id=? AND assessment_id=?', (l['id'], s['id'], aid)).fetchone()
+            registered=registrations.get(l['id'],set())
+            for s in subjects:
+                m=marks_by_key.get((l['id'],s['id']))
                 offered = level=='O-Level' and (s['id'] in registered or ((junior or not registered) and o_group(s['name']) in required))
                 if offered or (m and not junior):
                     papers=['ABS' if (l['id'],s['id'],i) in absences else (m['paper'+str(i)] if m else None) for i in ((1,) if junior else (1,2,3))]
@@ -3293,13 +3363,16 @@ def _resolve_badge_path():
             return p
     return _ensure_badge_file()
 
+os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 if not os.path.exists(DB_PATH) and os.path.exists(os.path.join(BASE_DIR, 'seesa_reports.db')):
     shutil.copy2(os.path.join(BASE_DIR, 'seesa_reports.db'), DB_PATH)
 
+initialize_database_performance()
 init_db()
 o_report_init()
 lin_init()
 academic_init()
+create_performance_indexes()
 with db() as c:
     c.execute('BEGIN IMMEDIATE')
     groups={o_group(r[0]) for r in c.execute("SELECT name FROM subjects WHERE level='O-Level'")}
