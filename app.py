@@ -604,8 +604,30 @@ LAYOUT = '''<!doctype html>
 .shell{display:grid;grid-template-columns:var(--sidebar) minmax(0,1fr);min-height:calc(100vh - var(--bar-height) - var(--school-height))}.side{background:var(--navy);color:#fff;position:sticky;top:calc(var(--bar-height) + var(--school-height));height:calc(100vh - var(--bar-height) - var(--school-height));overflow-y:auto;overscroll-behavior:contain;padding:16px 12px 20px;scrollbar-width:thin;scrollbar-color:#527a9e var(--navy);box-shadow:3px 0 10px #102b4e0d}.side-label{color:#9ebad5;font-size:11px;font-weight:700;letter-spacing:1.2px;padding:0 13px 15px}.side a{display:flex;align-items:center;gap:13px;color:#f5f9ff;padding:13px 12px;min-height:45px;font-weight:700;text-transform:uppercase;font-size:12px;line-height:1.4;text-decoration:none;border-radius:7px;margin:3px 0;border-left:3px solid transparent}.side a:hover{background:#1d4973}.side a.active{background:#246598;border-left-color:#74c9f8;box-shadow:0 2px 7px #081f3b30}.side a .nav-icon{width:17px;height:17px;flex:0 0 17px;color:#c6daef}.nav-divider{height:1px;background:#ffffff18;margin:15px 7px 8px}
 .main{min-width:0;padding:24px 22px 36px;max-width:1700px;width:100%;margin:0 auto}h1{margin:0 0 19px;font-size:24px;line-height:1.3;font-weight:750;text-transform:uppercase;color:#243b4b}h2{font-size:20px;line-height:1.3}h3{font-size:16px;margin:0 0 12px;color:#243b4b}h4{font-size:14px}.muted{color:#647582}.small{font-size:12px}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:16px 0}.card,.panel{background:#fff;border:1px solid var(--line);border-radius:7px;padding:19px;margin-bottom:16px;box-shadow:0 1px 4px #162e4806;min-width:0}.card{border-top:3px solid #246598}.num{font-size:28px;font-weight:800;color:#193e61;margin-top:9px}.panel p{line-height:1.5}.panel form+form{margin-top:10px}.tablewrap{overflow:auto;max-width:100%;scrollbar-width:thin;border-radius:3px}table{width:100%;border-collapse:collapse;background:white}th,td{text-align:left;padding:10px 9px;border-bottom:1px solid #e5e9ee;font-size:13px;line-height:1.35;vertical-align:middle}th{background:#e8eef5;color:#294153;font-weight:700}tbody tr:hover td{background:#f5f9fc}.report-table th,.report-table td{border:1px solid #000000}.report-table th{background:#000;color:#fff;font-weight:bold}input,select,textarea{padding:9px 10px;border:1px solid #cbd6e2;border-radius:5px;font:inherit;max-width:100%;width:100%;color:#20364a;background:#fff}input[readonly]{background:#eef2f6;color:#40566a;cursor:default}input[type=checkbox],input[type=radio]{width:auto;accent-color:var(--blue)}input[type=file]{padding:8px;margin:6px 0 10px}textarea{min-height:80px}label{font-size:13px;color:#40566a;display:block;margin:8px 0 5px;font-weight:600}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:10px 13px}.grid>*{min-width:0}.btn,button{background:#246598;color:#fff;border:0;padding:9px 13px;border-radius:5px;text-decoration:none;cursor:pointer;display:inline-block;font:inherit;font-weight:600;line-height:1.3}.btn:hover,button:hover{background:#194f7d;text-decoration:none}.btn.secondary,button.secondary{background:#e7eef5;color:#29415e}.btn.danger{background:#b93838}.actions{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.flash{padding:12px;background:#e8f5ed;border:1px solid #c7e4d2;border-radius:6px;margin-bottom:12px}.right{float:right}.inline{display:inline}.checkboxes{display:flex;gap:14px;flex-wrap:wrap}.checkboxes label,label.checkboxes{display:flex;align-items:center;gap:6px}.checkboxes input{width:auto}
 @media(min-width:1440px){.main{padding:28px 30px}.side a{font-size:13px}}@media(max-width:1100px){.main{padding:19px 18px}.side a{padding:12px 10px}.panel{padding:16px}.school-bar{padding-left:25px}}@media print{body{min-width:0;background:#fff}.app-head,.side,.actions,.btn,button{display:none!important}.shell{display:block}.main{padding:0;width:100%;max-width:none}.panel{box-shadow:none;border:0}.tablewrap{overflow:visible}}
+/* Pull-to-refresh uses the school strip so the rest of the layout stays still. */
+html,body{overscroll-behavior-y:none}
+#seesa-refresh-strip{position:absolute;top:var(--bar-height);left:0;right:0;height:var(--school-height);background:#fff;color:var(--red);z-index:3;display:flex;flex-direction:column;justify-content:center;align-items:center;gap:5px;padding:7px 3.6%;box-shadow:0 2px 3px #152f5020;font-weight:700;font-size:19px;text-align:center}
+#seesa-refresh-strip[hidden]{display:none}
+#seesa-refresh-track{width:100%;height:7px;background:#d6d6d6;overflow:hidden}
+#seesa-refresh-fill{width:0;height:100%;background:var(--red);transition:width .15s ease-out}
+#seesa-refresh-action{display:block;width:100%;background:transparent;color:#17649a;text-align:left;font-weight:normal;padding:10px 8px;border-radius:0}
+#seesa-refresh-action:hover{background:#edf3f9;color:#17649a}
+@media(prefers-reduced-motion:reduce){ #seesa-refresh-fill{transition:none}}
+@media print{ #seesa-refresh-strip{display:none!important}}
 </style></head><body>
-<header class="app-head"><div class="app-bar"><strong>SEESA</strong><details class="account-menu"><summary><span>{{session.get('username')}}</span><span class="dots" aria-label="Account menu">⋮</span></summary><div class="menu-box"><a href="{{url_for('settings')}}">Settings / Import</a><a href="{{url_for('logout')}}">Log out</a></div></details></div><div class="school-bar"><img class="school-logo" src="{{url_for('report_badge')}}" alt="School badge"><div class="school-title">{{school_name}} REPORTS SYSTEM</div><span class="school-caption"><a href="{{url_for('dashboard')}}" title="Change academic year on dashboard" style="white-space:nowrap;font-weight:bold">Academic year: {{active_year}}</a></span></div></header>
+<header class="app-head"><div class="app-bar"><strong>SEESA</strong><details class="account-menu"><summary><span>{{session.get('username')}}</span><span class="dots" aria-label="Account menu">⋮</span></summary><div class="menu-box"><button type="button" id="seesa-refresh-action">Refresh</button><a href="{{url_for('settings')}}">Settings / Import</a><a href="{{url_for('logout')}}">Log out</a></div></details></div><div class="school-bar"><img class="school-logo" src="{{url_for('report_badge')}}" alt="School badge"><div class="school-title">{{school_name}} REPORTS SYSTEM</div><span class="school-caption"><a href="{{url_for('dashboard')}}" title="Change academic year on dashboard" style="white-space:nowrap;font-weight:bold">Academic year: {{active_year}}</a></span></div><div id="seesa-refresh-strip" hidden><span id="seesa-refresh-label" role="status" aria-live="polite">Pull down to refresh</span><div id="seesa-refresh-track" role="progressbar" aria-label="Refresh progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="seesa-refresh-fill"></div></div></div></header>
+<script>(function(){
+'use strict';
+// Remove the one-use navigation marker before page scripts or forms read the URL.
+const u=new URL(location.href);if(u.searchParams.get('_seesa_refresh')==='1'){
+ u.searchParams.delete('_seesa_refresh');history.replaceState(history.state,'',u.href);
+ window.seesaRefreshArrival=true;
+ const strip=document.getElementById('seesa-refresh-strip');strip.hidden=false;
+ document.getElementById('seesa-refresh-label').textContent='Refreshing... 20%';
+ document.getElementById('seesa-refresh-fill').style.width='20%';
+ document.getElementById('seesa-refresh-track').setAttribute('aria-valuenow','20');
+}
+})();</script>
 <div class="shell"><nav class="side" aria-label="Main menu"><div class="side-label">MAIN MENU</div>
 {% for endpoint,label,icon,related in [
 ('dashboard','Dashboard','M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z','dashboard'),
@@ -702,6 +724,10 @@ async function flush(){for(let pass=0;pass<4;pass++){const active=states.filter(
  for(const s of active){if(!await save(s)){if(!s.pending&&!valid(s)&&confirm('Leave without saving the incomplete or invalid entry?')){s.baseline=snapshot(s);s.dirty.clear();continue;}return false;}}}
  return !states.some(s=>s.pending||changed(s));}
 async function go(fn){if(navigation)return;navigation=true;try{if(await flush())fn();else navigation=false;}catch(e){navigation=false;}}
+window.seesaFlushBeforeRefresh=async function(){
+ if(navigation)return false;navigation=true;
+ try{return await flush();}finally{navigation=false;}
+};
 function setup(marker){const f=marker.closest('form');if(!f)return;const mode=marker.dataset.auto;
  if(mode==='load'){loads.push(f);marker.remove();let timer;const load=()=>{if(f.checkValidity())go(()=>HTMLFormElement.prototype.submit.call(f));};
  f.addEventListener('change',()=>{clearTimeout(timer);load();});f.addEventListener('input',e=>{if(e.target.name==='q'){clearTimeout(timer);timer=setTimeout(load,850);}});
@@ -738,6 +764,63 @@ document.addEventListener('input',e=>{if(!e.isComposing)uppercase(e.target);},tr
 document.addEventListener('compositionend',e=>{if(editableText(e.target)){uppercase(e.target);e.target.dispatchEvent(new Event('input',{bubbles:true}));}},true);
 document.addEventListener('change',e=>{uppercase(e.target);if(e.target.matches('select[name="level"]')&&e.target.form)refreshClass(e.target.form);},true);
 document.addEventListener('submit',e=>{for(const el of e.target.elements||[])uppercase(el);},true);
+})();
+</script>
+<script>
+(function(){
+'use strict';
+const strip=document.getElementById('seesa-refresh-strip'), label=document.getElementById('seesa-refresh-label'), fill=document.getElementById('seesa-refresh-fill'), track=document.getElementById('seesa-refresh-track');
+const threshold=64;let gesture=null,busy=false,hideTimer=null,navTimer=null;
+function show(text,percent){clearTimeout(hideTimer);strip.hidden=false;label.textContent=text;fill.style.width=percent+'%';track.setAttribute('aria-valuenow',String(percent));}
+function hide(){clearTimeout(hideTimer);strip.hidden=true;fill.style.width='0%';track.setAttribute('aria-valuenow','0');}
+function stop(message){busy=false;show(message,0);hideTimer=setTimeout(hide,2400);}
+function complete(){show('Refreshing... 100%',100);hideTimer=setTimeout(()=>{busy=false;hide();},450);}
+if(window.seesaRefreshArrival){busy=true;if(document.readyState==='complete')complete();else window.addEventListener('load',complete,{once:true});}
+async function refresh(){
+ if(busy)return;busy=true;gesture=null;
+ const menu=document.querySelector('.account-menu');if(menu)menu.open=false;
+ show('Refreshing... 0%',0);
+ try{
+  if(navigator.onLine===false){stop('Offline — refresh not completed');return;}
+  if(window.seesaFlushBeforeRefresh&&!await window.seesaFlushBeforeRefresh()){stop('Refresh cancelled — changes not saved');return;}
+  // 20% is the completed save/preparation stage, not a simulated network percentage.
+  show('Refreshing... 20%',20);
+  const url=new URL(location.href);url.searchParams.delete('_seesa_progress');url.searchParams.set('_seesa_refresh','1');
+  // Use a real GET navigation (never repeat a POST), preserving filters and current page.
+  // The destination displays 100% only when its load event completes.
+  navTimer=setTimeout(()=>{if(busy)stop('Refresh taking longer — check connection');},45000);
+  location.replace(url.href);
+ }catch(e){stop('Refresh failed — try again');}
+}
+function atTop(target){
+ if(window.scrollY>2||document.documentElement.scrollTop>2||document.body.scrollTop>2)return false;
+ for(let el=target;el&&el!==document.body;el=el.parentElement){
+  const style=getComputedStyle(el);if(/auto|scroll|overlay/.test(style.overflowY)&&el.scrollHeight>el.clientHeight+2&&el.scrollTop>2)return false;
+ }
+ return true;
+}
+function scale(){return window.visualViewport?window.visualViewport.scale:1;}
+function cancel(){if(gesture&&gesture.claimed&&!busy)hide();gesture=null;}
+document.addEventListener('touchstart',e=>{
+ if(busy||e.touches.length!==1){cancel();return;}
+ const target=e.target;if(!target||!target.closest||target.closest('input,textarea,select,button,iframe,[contenteditable=true],.account-menu')||!atTop(target))return;
+ if(window.visualViewport&&window.visualViewport.offsetTop>2)return;
+ const t=e.touches[0];gesture={id:t.identifier,x:t.clientX,y:t.clientY,scale:scale(),claimed:false,distance:0,target:target};
+},{passive:true});
+document.addEventListener('touchmove',e=>{
+ if(!gesture||busy)return;if(e.touches.length!==1||!atTop(gesture.target)){cancel();return;}
+ const t=e.touches[0];if(t.identifier!==gesture.id){cancel();return;}
+ const dx=(t.clientX-gesture.x)*gesture.scale,dy=(t.clientY-gesture.y)*gesture.scale;
+ if(!gesture.claimed){if(Math.abs(dx)>10&&Math.abs(dx)>Math.abs(dy)||dy< -8){cancel();return;}if(dy<8)return;if(!e.cancelable){cancel();return;}gesture.claimed=true;}
+ if(e.cancelable)e.preventDefault();gesture.distance=Math.max(0,dy);
+ if(gesture.distance>=threshold)show('Release to refresh',100);else show('Pull down to refresh',Math.min(99,Math.round(gesture.distance/threshold*100)));
+},{passive:false});
+document.addEventListener('touchend',e=>{if(!gesture)return;const release=gesture.claimed&&gesture.distance>=threshold;cancel();if(release)refresh();},{passive:true});
+document.addEventListener('touchcancel',cancel,{passive:true});
+document.getElementById('seesa-refresh-action').addEventListener('click',refresh);
+window.seesaRefresh=refresh;
+window.addEventListener('pagehide',()=>{clearTimeout(navTimer);clearTimeout(hideTimer);});
+window.addEventListener('pageshow',e=>{if(e.persisted){busy=false;gesture=null;hide();}});
 })();
 </script>
 </body></html>
